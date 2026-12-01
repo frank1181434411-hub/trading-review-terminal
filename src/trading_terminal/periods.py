@@ -1,0 +1,172 @@
+import calendar
+import json
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from .extensions import Extensions
+from .finance import ZERO, calculate, drawdown, number, ratio, sharpe, summarize
+from .store import get, rows
+
+PERIODS = ("日", "周", "月", "年")
+
+
+def bounds(day, kind):
+    if kind == "日":
+        return day, day
+    if kind == "周":
+        monday = day - timedelta(days=day.weekday())
+        return monday, monday + timedelta(days=6)
+    if kind == "月":
+        return day.replace(day=1), day.replace(day=calendar.monthrange(day.year, day.month)[1])
+    if kind == "年":
+        return date(day.year, 1, 1), date(day.year, 12, 31)
+    raise ValueError("周期无效")
+
+
+def local_day(timestamp, zone):
+    return datetime.fromisoformat(timestamp).astimezone(zone).date()
+
+
+class Reporting:
+    def __init__(self, store):
+        self.store = store
+        self.db = store.db
+
+    def period(self, account, kind, day, values=None):
+        start, _ = bounds(day, kind)
+        key = (account, kind, start.isoformat())
+        if values is None:
+            with self.db.read() as conn:
+                found = rows(conn.execute("SELECT * FROM periods WHERE account_id=? AND kind=? AND start=?", key))
+                return found[0] if found else {}
+        with self.db.write() as conn:
+            existing = conn.execute("SELECT archived FROM periods WHERE account_id=? AND kind=? AND start=?",
+                                    key).fetchone()
+            conn.execute("""INSERT OR REPLACE INTO periods VALUES(?,?,?,?,?,?,?,?)""",
+                         (*key, int(values["archived"]), *(values[k] for k in
+                           ("summary", "notes", "issues", "improvement"))))
+        before = bool(existing and existing[0])
+        if values["archived"] != before:
+            self.store.emit("period_archived" if values["archived"] else "period_reopened",
+                            account=account, kind=kind, date=start.isoformat())
+
+    def campaign_rows(self, accounts, start=None, end=None, target=None, filters=None):
+        filters = filters or {}
+        extension = Extensions(self.store)
+        found = []
+        with self.db.read() as conn:
+            definitions = {r["id"]: r for r in rows(conn.execute("SELECT * FROM definitions"))}
+            for account_id in accounts:
+                account = get(conn, "SELECT * FROM accounts WHERE id=?", (account_id,))
+                zone = ZoneInfo(account["zone"])
+                currency = target or account["currency"]
+                sql = "t.account_id=? AND t.deleted=0 AND t.closed IS NOT NULL"
+                args = [account_id]
+                if start and start > date.min:
+                    sql += " AND t.closed>=?"
+                    args.append(max(date.min, start - timedelta(days=1)).isoformat())
+                if end and end < date.max:
+                    sql += " AND t.closed<?"
+                    args.append(min(date.max, end + timedelta(days=2)).isoformat())
+                metadata = defaultdict(dict)
+                for item in conn.execute(f"""SELECT r.trade_id,r.stage,r.fields FROM reviews r
+                             JOIN trades t ON r.trade_id=t.id WHERE {sql}""", args):
+                    metadata[item[0]].update(json.loads(item[2]))
+                custom = defaultdict(dict)
+                for key, definition, value in conn.execute(f"""SELECT v.trade_id,v.definition_id,v.value
+                         FROM trade_values v JOIN trades t ON t.id=v.trade_id WHERE {sql}""", args):
+                    custom[key][definition] = json.loads(value)
+                query = f"""SELECT t.*,i.code,i.market FROM trades t JOIN instruments i ON t.instrument_id=i.id
+                          WHERE {sql} ORDER BY t.closed,t.id"""
+                for row in rows(conn.execute(query, args)):
+                    day = local_day(row["closed"], zone)
+                    if (start and day < start) or (end and day > end):
+                        continue
+                    key = row["id"]
+                    result = json.loads(row["result"])
+                    labels = defaultdict(list)
+                    logical = []
+                    fields = {}
+                    for definition, value in custom[key].items():
+                        d = definitions[definition]
+                        if d["kind"] == "数值检定":
+                            _, legs = self.store.details(key, conn)
+                            logical.append(extension.rule_result(row, legs, value)[1])
+                        elif d["kind"] in {"错误标签", "正确标签"} and value:
+                            labels[d["kind"]].append(d["name"])
+                        elif d["kind"] == "字段":
+                            fields[d["name"]] = value
+                    candidate = {**row, **metadata[key], **fields, "错误标签": labels["错误标签"],
+                                 "正确标签": labels["正确标签"], "检定": logical}
+                    if not all(str(value).casefold() in str(candidate.get(k, "")).casefold()
+                               for k, value in filters.items() if value not in ("", None)):
+                        continue
+                    fx = self.store.rate(row["currency"], currency)
+                    for field in ("gross", "net", "fee", "spread", "slippage", "swap", "adjustment"):
+                        result[field] = number(result[field]) * fx
+                    found.append({**candidate, **result, "date": day, "account": account["name"],
+                                  "closed": row["closed"], "currency": currency})
+        return sorted(found, key=lambda r: (r["closed"], r["id"]))
+
+    def report(self, campaigns):
+        report = summarize(campaigns)
+        labels = Counter(tag for row in campaigns for tag in row["错误标签"])
+        results = [value for row in campaigns for value in row["检定"] if value in {"一致", "矛盾"}]
+        scores = [number(row["执行评分"]) for row in campaigns if row.get("执行评分")]
+        report["逻辑一致率"] = ratio(number(results.count("一致")), len(results))
+        report["平均执行评分"] = ratio(sum(scores, ZERO), len(scores))
+        report["问题前五"] = "、".join(f"{tag} ({count})" for tag, count in labels.most_common(5))
+        return report
+
+    def curves(self, accounts, target=None, start=None, end=None):
+        balances = defaultdict(lambda: [ZERO, ZERO])
+        initial = ZERO
+        with self.db.read() as conn:
+            for account_id in accounts:
+                acct = get(conn, "SELECT * FROM accounts WHERE id=?", (account_id,))
+                zone = ZoneInfo(acct["zone"])
+                currency = target or acct["currency"]
+                fx = self.store.rate(acct["currency"], currency)
+                initial += number(acct["initial"]) * fx
+                cash = rows(conn.execute("SELECT * FROM cash WHERE account_id=?", (account_id,)))
+                transfers = {item["transfer"] for item in cash if item["transfer"] and
+                             conn.execute("SELECT 1 FROM cash WHERE transfer=? AND account_id IN (" +
+                                          ",".join("?" for _ in accounts) + ") AND account_id<>?",
+                                          (item["transfer"], *accounts, account_id)).fetchone()}
+                for item in cash:
+                    if item["transfer"] not in transfers:
+                        balances[local_day(item["timestamp"], zone)][0] += number(item["amount"]) * fx
+                history = rows(conn.execute("""SELECT e.*,t.currency,t.factor,t.direction FROM executions e
+                     JOIN trades t ON e.trade_id=t.id WHERE t.account_id=? AND t.deleted=0
+                     ORDER BY e.trade_id,e.timestamp,e.id""", (account_id,)))
+                groups = defaultdict(list)
+                for leg in history:
+                    leg["manual_slippage"] = leg["execution_type"].endswith("|手动滑点")
+                    groups[leg["trade_id"]].append(leg)
+                for legs in groups.values():
+                    first = legs[0]
+                    _, activity = calculate(legs, first["direction"], first["factor"])
+                    conversion = self.store.rate(first["currency"], currency)
+                    for timestamp, value in activity:
+                        balances[local_day(timestamp, zone)][1] += value * conversion
+        money = initial
+        pnl = ZERO
+        performance = []
+        returns = []
+        for day, (cash, trade) in sorted(balances.items()):
+            if end and day > end:
+                break
+            if start and day < start:
+                money += cash + trade
+                continue
+            if not performance:
+                beginning = money
+            if money > 0:
+                returns.append(trade / money)
+            money += cash + trade
+            pnl += trade
+            performance.append((day, money, pnl))
+        if not performance:
+            beginning = money
+        return beginning, performance, drawdown([beginning, *(row[1] for row in performance)]), sharpe(returns)

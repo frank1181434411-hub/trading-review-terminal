@@ -1,0 +1,136 @@
+import json
+from collections import defaultdict
+from decimal import Decimal
+from pathlib import Path
+
+from openpyxl import Workbook
+from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+from openpyxl.drawing.image import Image
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+from .extensions import Extensions
+from .periods import bounds
+from .review_fields import STAGES
+
+
+def append(sheet, values):
+    index = sheet.max_row + 1 if sheet["A1"].value is not None else 1
+    for col, value in enumerate(values, 1):
+        cell = sheet.cell(index, col, float(value) if isinstance(value, Decimal) else value)
+        if isinstance(value, str):
+            cell.data_type = "s"
+
+
+def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, filters=None):
+    path = Path(path)
+    records = reporting.campaign_rows(accounts, start, end, currency, filters)
+    totals = reporting.report(records)
+    book = Workbook()
+    overview = book.active
+    overview.title = "1_汇总看板与图表"
+    append(overview, ["指标", "结果", "平仓日", "累计净盈亏"])
+    running = Decimal(0)
+    for index, item in enumerate(totals.items(), 2):
+        append(overview, item)
+    for index, row in enumerate(records, 2):
+        running += row["net"]
+        overview.cell(index, 3, row["date"])
+        overview.cell(index, 4, float(running))
+    if records:
+        line = LineChart()
+        line.title = "累计净盈亏"
+        line.add_data(Reference(overview, min_col=4, min_row=1, max_row=len(records)+1), titles_from_data=True)
+        overview.add_chart(line, "F2")
+        pie = PieChart()
+        pie.title = "盈利、亏损与保本笔数"
+        pie.add_data(Reference(overview, min_col=2, min_row=3, max_row=5))
+        pie.set_categories(Reference(overview, min_col=1, min_row=3, max_row=5))
+        overview.add_chart(pie, "F18")
+    for i, kind in enumerate(("年", "月", "周", "日"), 2):
+        sheet = book.create_sheet(f"{i}_{dict(年='年度', 月='月度', 周='周度', 日='每日')[kind]}汇总")
+        append(sheet, ("开始", "结束", *totals.keys(), "账户与手动总结", "备注", "问题", "改进"))
+        groups = defaultdict(list)
+        for row in records:
+            groups[bounds(row["date"], kind)].append(row)
+        # The export retains independently saved manual summaries even when a period contains no trades.
+        manual = defaultdict(list)
+        for acct in accounts:
+            with reporting.db.read() as conn:
+                for anchor, summary, notes, issues, improvement in conn.execute(
+                    "SELECT start,summary,notes,issues,improvement FROM periods WHERE account_id=? AND kind=?",
+                    (acct, kind),
+                ):
+                    from datetime import date
+                    window = bounds(date.fromisoformat(anchor), kind)
+                    if (start and window[1] < start) or (end and window[0] > end):
+                        continue
+                    label = next(a["name"] for a in reporting.store.list("accounts") if a["id"] == acct)
+                    manual[window].append((label, summary, notes, issues, improvement))
+        for left, right in sorted(groups.keys() | manual.keys()):
+            report = reporting.report(groups[left, right])
+            clipped_left, clipped_right = max(start or left, left), min(end or right, right)
+            if kind == "周":
+                label = "完整自然周" if (left, right) == (clipped_left, clipped_right) else "筛选范围周片段"
+                left_value = f"{clipped_left} ({label})"
+            else:
+                left_value = clipped_left.isoformat()
+            saved = manual[left, right]
+            append(sheet, (left_value, clipped_right.isoformat(), *report.values(),
+                           *["\n".join(f"{item[0]} {item[j]}" for item in saved) for j in range(1, 5)]))
+        if groups and kind == "日":
+            chart = BarChart()
+            chart.title = "日净盈亏"
+            index = list(totals).index("净盈亏") + 3
+            chart.add_data(Reference(sheet, min_col=index, min_row=1, max_row=sheet.max_row),
+                           titles_from_data=True)
+            chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=sheet.max_row))
+            sheet.add_chart(chart, "AB2")
+    sheet = book.create_sheet("6_原始交易明细")
+    stage_fields = [field for group in STAGES.values() for field in group]
+    append(sheet, ["行类型", "账户", "主单", "品种", "方向", "清仓日期", "结算币", "净盈亏", "初始 R",
+                   "成交时刻", "开平", "数量", "价格", "手续费", "点差", "滑点", "隔夜", "调整",
+                   "平台盈亏", "来源", "成交编号", "成交备注", "截图", "扩展字段和标签", *stage_fields])
+    ext = Extensions(reporting.store)
+    for trade in records:
+        record, legs = reporting.store.details(trade["id"])
+        base = [trade[k] for k in ("account", "id", "code", "direction", "date", "currency")]
+        append(sheet, ["主交易", *base, trade["net"], trade["r"], *[None] * 14,
+                       json.dumps(ext.values(trade["id"]), ensure_ascii=False),
+                       *[trade.get(name) for name in stage_fields]])
+        image_row = sheet.max_row
+        for image in ext.images(record["id"]):
+            src = ext.screenshot_dir() / image["filename"]
+            if not src.is_file():
+                continue
+            thumbnail = Image(src)
+            factor = min(1, 170 / thumbnail.width, 91 / thumbnail.height)
+            thumbnail.width = int(thumbnail.width * factor)
+            thumbnail.height = int(thumbnail.height * factor)
+            sheet.add_image(thumbnail, f"W{image_row}")
+            sheet.row_dimensions[image_row].height = 70
+            image_row += 1
+            append(sheet, ["截图", *base, None, None, image["stage"]])
+        for leg in legs:
+            append(sheet, ["子成交", *base, None, None, *[leg[k] for k in (
+                "timestamp", "side", "qty", "price", "fee", "spread", "slippage", "swap", "adjustment",
+                "platform_pnl", "source", "external_id", "notes")]])
+    for current in book:
+        current.freeze_panes = "B2"
+        current.auto_filter.ref = current.dimensions
+        for cell in current[1]:
+            cell.font = Font(color="FFFFFF", bold=True)
+            cell.fill = PatternFill("solid", fgColor="21465B")
+            current.column_dimensions[get_column_letter(cell.column)].width = 24
+    path.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    try:
+        with path.open("xb") as output:
+            created = True
+            book.save(output)
+    except BaseException:
+        if created:
+            path.unlink(missing_ok=True)
+        raise
+    reporting.store.emit("data_exported", path=str(path), count=len(records))
+    return len(records)
