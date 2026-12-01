@@ -1,5 +1,18 @@
 # 需求追踪矩阵
 
+## 1.1.0 增量更新
+
+| 模块 | 状态及验证 |
+| --- | --- |
+| 数值编辑与校验 | 千分位、原始值、字段焦点、放弃提示及滚轮保护，见 test_numeric_form.py。 |
+| 账务迁移与费用 | 0003–0005 迁移，成交分项费用、历史汇率、固定风险/权益、订单状态和日结快照，见 test_accounting_update.py、test_release_regressions.py。 |
+| 后台任务与工作区安全 | Parquet 分片、Excel 压缩与原图链接、进度取消、SQLite 备份和 ZIP 恢复，见 test_storage_jobs.py。 |
+| 数据入口 | MT5 官方成交和合约同步、标准 MT4 与映射 HTML/CSV/XLSX，见 test_import_transactions.py。MT5 实机初始化失败，生产经纪商权限未验证。 |
+| 回放与回测 | 已测试真实行情门控、30 秒/M1 精度降级、逐根策略与子进程强制终止；缺少合格 MT 行情时禁用。 |
+| 界面与 EXE | 截图、标签、周期菜单和交易时区已接入；版本化输出与便携 ZIP，实机结果见 TEST_REPORT.md。 |
+
+## 原始交付基线
+
 | 编号 | 需求 | 代码 | 测试 / 验证 | 状态 | 限制 |
 | --- | --- | --- | --- | --- | --- |
 | 01 | Windows、独立虚拟环境、版本配置、本地 Git | pyproject.toml、requirements.txt、main.py | Windows 启动检查、pip check | 已实现并通过测试 | Python 3.12 x64 |

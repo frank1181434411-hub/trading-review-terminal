@@ -57,7 +57,7 @@ class Journal(QWidget):
         layout = QVBoxLayout(self)
         layout.addLayout(
             ribbon(
-                button("新增主交易", self.create),
+                button("新增主交易", lambda: self.create()),
                 button("详情 / 编辑", self.edit),
                 button("删除 / 恢复", self.delete),
                 self.view,
@@ -143,7 +143,7 @@ class Journal(QWidget):
         self.grid.fill(result)
         self.count.setText(f"第 {self.offset // self.page_size + 1} 页 · 当前 {len(result)} 条")
 
-    def create(self):
+    def create(self, entry_day=None):
         account = self.host.account()
         instruments = self.store.list("instruments")
         if not account or not instruments:
@@ -192,7 +192,7 @@ class Journal(QWidget):
             ],
             save,
         ):
-            TradeDialog(self, result["id"]).exec()
+            TradeDialog(self, result["id"], entry_day=entry_day).exec()
             self.host.refresh()
 
     def edit(self):

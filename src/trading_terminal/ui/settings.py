@@ -29,7 +29,8 @@ SPECS = (
     ("quote", "报价币"),
     ("size", "每手数量"),
     ("tick", "最小 Tick"),
-    ("point", "每点价值"),
+    ("point", "每点价值（备注）"),
+    ("price_point", "每 Point 对应价格差"),
     ("min_qty", "最小交易数量"),
     ("step", "数量步长"),
     ("fee", "手续费规则"),
@@ -215,7 +216,7 @@ class Settings(QWidget):
                     label,
                     present.get(k, "1" if k == "size" else ""),
                     POSITIVE
-                    if k in {"size", "tick", "point", "min_qty", "step"}
+                    if k in {"size", "tick", "point", "price_point", "min_qty", "step"}
                     else MONEY
                     if k
                     in {
@@ -360,15 +361,22 @@ class Settings(QWidget):
             lambda p: message(self, "已备份", p),
         )
 
+    def allow_restore(self):
+        if self.host.workers:
+            message(self, "恢复等待", "请等待当前后台作业结束，再恢复工作区。")
+            return False
+        return True
+
     def restore(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择数据库备份", str(self.host.directory("backups")), "SQLite (*.sqlite3)"
         )
         if not path or not confirm(self, "恢复数据库", "使用备份替换当前数据库，并先保留一份迁移前快照？"):
             return
-        self.host.background(
-            "恢复数据库", lambda: restore(self.store.db, path), self.restore_done, modal=True
-        )
+        if self.allow_restore():
+            self.host.background(
+                "恢复数据库", lambda: restore(self.store.db, path), self.restore_done, modal=True
+            )
 
     def backup_zip(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -389,6 +397,8 @@ class Settings(QWidget):
             )
 
     def restore_zip(self):
+        if not self.allow_restore():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "选择整包备份", str(self.host.directory("backups")), "ZIP 压缩包 (*.zip)"
         )

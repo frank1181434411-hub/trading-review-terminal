@@ -1,4 +1,3 @@
-import re
 import shutil
 import sqlite3
 from contextlib import closing
@@ -6,14 +5,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .backup import backup, check, restore
+from .backup import SCREENSHOT, backup, check, restore
 from .extensions import Extensions
 from .store import packed
 from .tasks import Task
 
 DATABASE = "database.sqlite3"
 MAX_BACKUP_BYTES = 16 * 1024**3
-SCREENSHOT = re.compile(r"[a-f0-9]{32}\.png\Z", re.IGNORECASE)
 
 
 def attachments(database):
@@ -45,7 +43,7 @@ def create_bundle(store, destination, task=None):
                 if not image.is_file() or not image.resolve().is_relative_to(screenshot_dir.resolve()):
                     raise ValueError(f"截图缺失或位于截图目录之外 {name}")
                 archive.write(image, "screenshots/" + name)
-        task.check()
+        task.commit_boundary()
         staged_zip.rename(destination)
     return destination
 
@@ -91,6 +89,7 @@ def restore_bundle(store, source, task=None):
                     )
                     conn.commit()
                 task.report(len(expected), len(expected) + 1, "正在切换数据库快照")
+                task.commit_boundary()
                 recovery = restore(store.db, db)
                 keep = True
                 return recovery

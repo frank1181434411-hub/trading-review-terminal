@@ -1,15 +1,15 @@
 import json
-from datetime import datetime
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 from io import BytesIO
 
 from PySide6.QtCore import QBuffer, QIODevice
-from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
     QLabel,
-    QScrollArea,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -19,15 +19,21 @@ from ..extensions import Extensions
 from ..finance import calculate, execution_slippage, number, unrealized
 from ..review_fields import STAGES
 from ..numeric import DecimalField, MONEY, NONNEGATIVE, POSITIVE, REQUIRED_POSITIVE, RISK, SCORE
-from ..store import now, utc
-from .common import Grid, button, combo, confirm, form, guarded, message, ribbon, show
+from ..store import now
+from ..reports_import import aware_local
+from .common import Form, Grid, button, combo, confirm, form, guarded, message, ribbon, show
+
+
+from .image_view import preview as preview_image
+from .tag_picker import TagPicker
 
 
 class TradeDialog(QDialog):
-    def __init__(self, journal, key):
+    def __init__(self, journal, key, entry_day=None):
         super().__init__(journal)
         self.host = journal.host
         self.store, self.key = journal.store, key
+        self.entry_day = entry_day
         self.ext = Extensions(self.store)
         self.setWindowTitle(f"主交易 #{key}")
         self.resize(960, 650)
@@ -84,6 +90,7 @@ class TradeDialog(QDialog):
             )
         )
         panel.addWidget(self.images)
+        self.images.doubleClicked.connect(lambda _: self.preview())
         QShortcut(QKeySequence.StandardKey.Paste, panel.parentWidget(), activated=self.paste)
         panel = self.tab("扩展字段和标签")
         self.values = Grid(("定义编号", "类别", "名称", "内容", "检定结果"))
@@ -180,7 +187,21 @@ class TradeDialog(QDialog):
 
     def execution(self, key):
         leg = next((row for row in self.legs if row["id"] == key), {})
-        local = datetime.fromisoformat(leg.get("timestamp") or now()).astimezone(self.host.zone())
+        zone = self.host.zone()
+        asset = next(
+            row for row in self.store.list("instruments") if row["id"] == self.record["instrument_id"]
+        )
+        specs = json.loads(asset["specs"])
+        exchange = ZoneInfo(specs["zone"]) if specs.get("zone") else zone
+        source_time = datetime.fromisoformat(leg.get("timestamp") or now())
+        if key is None and self.entry_day:
+            source_time = (
+                datetime.fromisoformat(self.legs[-1]["timestamp"]) + timedelta(minutes=1)
+                if self.legs
+                else datetime.combine(self.entry_day, time(9, 30), tzinfo=zone)
+            )
+        local = source_time.astimezone(zone)
+        venue = source_time.astimezone(exchange)
         side = leg.get("side") or ("close" if self.legs else "open")
         default_fee = self.host.account_record().get("fee", "0")
         names = (
@@ -197,7 +218,20 @@ class TradeDialog(QDialog):
             ("platform_pnl", "平台原始盈亏", ""),
         )
         fields = [
-            ("timestamp", "成交时间（ISO 8601，含偏移）", local.isoformat(), None, utc),
+            (
+                "timestamp",
+                "账户本地成交时间",
+                local.isoformat(),
+                None,
+                lambda value: aware_local(value, zone),
+            ),
+            (
+                "venue_time",
+                f"交易所成交时间 · {exchange.key}",
+                venue.isoformat(),
+                None,
+                lambda value: aware_local(value, exchange),
+            ),
             ("side", "开平", side, [("开仓 / 加仓", "open"), ("减仓 / 平仓", "close")]),
             ("execution_type", "类型", (leg.get("execution_type") or "").split("|")[0]),
         ]
@@ -216,16 +250,35 @@ class TradeDialog(QDialog):
             )
             for k, label, default in names
         )
+        units = [("货币金额", "money"), ("价格差", "difference"), ("Points（报价点）", "points")]
         fields += [
+            ("spread_unit", "点差单位", "money", units),
+            ("slippage_unit", "手动滑点单位", "money", units),
             ("manual_slippage", "手动覆盖滑点", leg.get("manual_slippage", False), "bool"),
             ("notes", "备注", leg.get("notes", ""), "long"),
         ]
-        if form(
-            self,
-            "编辑成交" if key else "新增成交",
-            fields,
-            lambda d: self.store.execution(self.key, {**leg, **d}, key),
-        ):
+        dialog = Form(self, "编辑成交" if key else "新增成交", fields)
+        account_clock, venue_clock = dialog.fields["timestamp"], dialog.fields["venue_time"]
+
+        def convert(source, source_zone, target, target_zone):
+            try:
+                target.setText(
+                    datetime.fromisoformat(aware_local(source.text().strip(), source_zone))
+                    .astimezone(target_zone)
+                    .isoformat()
+                )
+            except (ValueError, KeyError):
+                return
+
+        account_clock.textEdited.connect(lambda _: convert(account_clock, zone, venue_clock, exchange))
+        venue_clock.textEdited.connect(lambda _: convert(venue_clock, exchange, account_clock, zone))
+
+        def save(data):
+            data["timestamp"] = aware_local(data["timestamp"], zone)
+            self.store.execution(self.key, {**leg, **data}, key)
+
+        dialog.action = save
+        if dialog.exec():
             self.refresh()
 
     def remove(self):
@@ -239,9 +292,20 @@ class TradeDialog(QDialog):
         timestamp = datetime.now(self.host.zone()).isoformat()
         fields = [
             ("price", "标记价格", last.get("price"), REQUIRED_POSITIVE),
-            ("timestamp", "标价时间（含 UTC 偏移）", timestamp, None, utc),
+            (
+                "timestamp",
+                "标价时间（含 UTC 偏移）",
+                timestamp,
+                None,
+                lambda value: aware_local(value, self.host.zone()),
+            ),
         ]
-        if form(self, "手动估值", fields, lambda d: self.store.mark(self.key, **d)):
+        if form(
+            self,
+            "手动估值",
+            fields,
+            lambda d: self.store.mark(self.key, d["price"], aware_local(d["timestamp"], self.host.zone())),
+        ):
             self.refresh()
 
     def risk(self):
@@ -293,24 +357,13 @@ class TradeDialog(QDialog):
         if not definitions:
             message(self, "扩展字段", "请先在系统设置中创建字段或标签定义。")
             return
-        key = []
-        if not form(
-            self,
-            "选择定义",
-            [
-                (
-                    "id",
-                    "定义",
-                    self.values.current(),
-                    [(row["kind"] + " · " + row["name"], row["id"]) for row in definitions],
-                )
-            ],
-            lambda d: key.append(d["id"]),
-        ):
+        selector = TagPicker(self, definitions, self.ext.values(self.key))
+        if not selector.exec():
             return
-        row = next(d for d in definitions if d["id"] == key[0])
+        definition_id = selector.selected_id
+        row = next(d for d in definitions if d["id"] == definition_id)
         config = json.loads(row["config"])
-        value = self.ext.values(self.key).get(key[0], config.get("default"))
+        value = self.ext.values(self.key).get(definition_id, config.get("default"))
         if row["kind"] == "数值检定":
             value = value or {}
             rule = value.get("rule", config)
@@ -340,9 +393,9 @@ class TradeDialog(QDialog):
                         [("首笔开仓价", "first_entry"), ("加权开仓均价", "entry")],
                     )
                 )
-            form(self, row["name"], fields, lambda d: self.ext.assign(self.key, key[0], d))
+            form(self, row["name"], fields, lambda d: self.ext.assign(self.key, definition_id, d))
         elif row["kind"] in {"正确标签", "错误标签"}:
-            guarded(self, lambda: self.ext.assign(self.key, key[0], True))
+            guarded(self, lambda: self.ext.assign(self.key, definition_id, True))
         else:
             kind = config["type"]
             typed_json = kind in {"多选", "图片关联"}
@@ -360,7 +413,7 @@ class TradeDialog(QDialog):
                 row["name"],
                 [("value", f"值（{kind}）", initial, choices.get(kind))],
                 lambda d: self.ext.assign(
-                    self.key, key[0], json.loads(d["value"]) if typed_json else d["value"]
+                    self.key, definition_id, json.loads(d["value"]) if typed_json else d["value"]
                 ),
             )
         self.refresh()
@@ -372,10 +425,21 @@ class TradeDialog(QDialog):
             self.refresh()
 
     def add_image(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择截图", "", "图片 (*.png *.jpg *.jpeg *.webp *.bmp)")
-        if path:
-            guarded(self, lambda: self.ext.add_image(self.key, self.stage.currentData(), path))
-            self.refresh()
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择一张或多张截图", "", "图片 (*.png *.jpg *.jpeg *.webp *.bmp)"
+        )
+        if not paths:
+            return
+        stage = self.stage.currentData()
+
+        def work(task):
+            for index, path in enumerate(paths):
+                task.report(index, len(paths), "正在导入截图")
+                self.ext.add_image(self.key, stage, path)
+
+        self.host.background(
+            "导入截图", work, lambda _: self.refresh(), modal=True, with_task=True, on_error=self.refresh
+        )
 
     def paste(self):
         image = QApplication.clipboard().image()
@@ -394,16 +458,7 @@ class TradeDialog(QDialog):
         key = self.images.current()
         row = next((item for item in self.ext.images(self.key) if item["id"] == key), None)
         if row:
-            dialog = QDialog(self)
-            dialog.setWindowTitle("截图原始尺寸")
-            dialog.resize(850, 570)
-            layout = QVBoxLayout(dialog)
-            scroll = QScrollArea()
-            image = QLabel()
-            image.setPixmap(QPixmap(str(self.ext.screenshot_dir() / row["filename"])))
-            scroll.setWidget(image)
-            layout.addWidget(scroll)
-            dialog.exec()
+            preview_image(self, self.ext.screenshot_dir() / row["filename"])
 
     def remove_image(self):
         key = self.images.current()

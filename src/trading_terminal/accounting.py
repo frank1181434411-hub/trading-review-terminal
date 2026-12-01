@@ -2,7 +2,7 @@ import json
 from collections import deque
 from datetime import date, datetime, time
 
-from .finance import ZERO, number
+from .finance import ZERO, calculate, number
 
 
 def currency_code(code):
@@ -38,6 +38,17 @@ def convert_points(points, point_size, qty, factor):
     return difference, difference * quantity * contract
 
 
+def monetary_cost(value, unit, qty, factor, point_size=None):
+    value = number(value or 0)
+    if unit == "money" or not value:
+        return value
+    if unit == "difference":
+        return value * number(qty) * number(factor)
+    if unit == "points" and point_size not in (None, ""):
+        return convert_points(value, point_size, qty, factor)[1]
+    raise ValueError("Points 换算需要在品种设置填写每 Point 的价格差")
+
+
 def configured_costs(specs, default_fee, data, factor, earlier, session_day):
     qty, price = number(data["qty"]), number(data["price"])
     fee = specs.get("fee_per_execution")
@@ -66,8 +77,17 @@ def configured_costs(specs, default_fee, data, factor, earlier, session_day):
                     lots.append((number(leg["qty"]), session_day(leg["timestamp"])))
                 else:
                     list(take(number(leg["qty"])))
+            default_per_unit = number(fee) / qty
             fee = sum(
-                (used * number((today if opened == closed_on else prior) or 0) for used, opened in take(qty)),
+                (
+                    used
+                    * (
+                        number(selected)
+                        if (selected := today if opened == closed_on else prior) not in (None, "")
+                        else default_per_unit
+                    )
+                    for used, opened in take(qty)
+                ),
                 ZERO,
             )
     return {"fee": fee, "commission": commission, "tax": tax}
@@ -92,16 +112,30 @@ def opening_equity(conn, trade, opened, rate):
         "SELECT amount FROM cash WHERE account_id=? AND timestamp<?", (account, opened)
     ):
         balance += number(amount)
-    for raw, currency, timestamp in conn.execute(
-        """SELECT result,currency,closed FROM trades
+    for key, raw, currency, direction, factor in conn.execute(
+        """SELECT id,result,currency,direction,factor FROM trades
                WHERE account_id=? AND deleted=0 AND closed<?""",
         (account, opened),
     ):
         try:
-            fx = rate(currency, base[1], datetime.fromisoformat(timestamp).astimezone(zone).date(), conn=conn)
+            if currency == base[1]:
+                balance += number(json.loads(raw)["net"])
+                continue
+            cursor = conn.execute("SELECT * FROM executions WHERE trade_id=? ORDER BY timestamp,id", (key,))
+            names = [column[0] for column in cursor.description]
+            legs = [dict(zip(names, row)) for row in cursor]
+            for leg in legs:
+                leg["manual_slippage"] = leg["execution_type"].endswith("|手动滑点")
+
+            def exchange(stamp):
+                return rate(
+                    currency, base[1], datetime.fromisoformat(stamp).astimezone(zone).date(), conn=conn
+                )
+
+            cash, _ = calculate(legs, direction, factor, exchange=exchange)
+            balance += cash.net
         except ValueError:
             return None
-        balance += number(json.loads(raw)["net"]) * fx
     return balance
 
 

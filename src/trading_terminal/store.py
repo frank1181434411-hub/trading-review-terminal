@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .accounting import configured_costs, currency_code, dated_rate, market_day, opening_equity
+from .accounting import configured_costs, currency_code, dated_rate, market_day, monetary_cost, opening_equity
 from .finance import ZERO, calculate, number, planned_risk
 from .review_fields import STAGES
 from .numeric import FieldError
@@ -318,9 +318,11 @@ class Store:
             str(number(external_pnl)) if external_pnl not in (None, "") else None,
         )
         with self.using(conn) as db:
-            if data.get("source", "manual") == "manual" and any(
+            auto = data.get("source", "manual") == "manual" and any(
                 data.get(k) in (None, "") for k in ("fee", "commission", "tax")
-            ):
+            )
+            alternate = any(data.get(k + "_unit", "money") != "money" for k in ("spread", "slippage"))
+            if auto or alternate:
                 terms = get(
                     db,
                     """SELECT i.specs,t.factor,a.fee,a.zone FROM trades t JOIN instruments i ON i.id=t.instrument_id
@@ -328,6 +330,23 @@ class Store:
                     (trade,),
                 )
                 specs = json.loads(terms["specs"])
+            if alternate:
+                converted = list(values)
+                for field, index in (("spread", 5), ("slippage", 6)):
+                    try:
+                        converted[index] = str(
+                            monetary_cost(
+                                data.get(field),
+                                data.get(field + "_unit", "money"),
+                                data["qty"],
+                                terms["factor"],
+                                specs.get("price_point"),
+                            )
+                        )
+                    except ValueError as exc:
+                        raise FieldError(field, str(exc)) from exc
+                values = tuple(converted)
+            if auto:
                 earlier = rows(
                     db.execute(
                         """SELECT * FROM executions WHERE trade_id=?
@@ -514,12 +533,14 @@ class Store:
                 return
             if recipient == account or recipient is None:
                 raise FieldError("recipient", "请指定另一收款账户")
-            source = get(conn, "SELECT currency FROM accounts WHERE id=?", (account,))["currency"]
+            origin = get(conn, "SELECT currency,zone FROM accounts WHERE id=?", (account,))
+            source = origin["currency"]
             target = get(conn, "SELECT currency FROM accounts WHERE id=?", (recipient,))["currency"]
+            rate_day = datetime.fromisoformat(timestamp).astimezone(ZoneInfo(origin["zone"])).date()
             received = (
                 number(incoming)
                 if incoming not in (None, "")
-                else amount * self.rate(source, target, datetime.fromisoformat(timestamp).date(), conn=conn)
+                else amount * self.rate(source, target, rate_day, conn=conn)
             )
             if received <= 0 or (source == target and received != amount):
                 raise FieldError("incoming", "到账金额无效")
@@ -537,9 +558,10 @@ class Store:
             "active": "t.deleted=0",
             "closed": "t.deleted=0 AND t.closed IS NOT NULL",
             "open": (
-                "t.deleted=0 AND t.closed IS NULL AND (t.disposition='正常' OR "
-                "EXISTS (SELECT 1 FROM executions e WHERE e.trade_id=t.id))"
+                "t.deleted=0 AND t.closed IS NULL AND "
+                "EXISTS (SELECT 1 FROM executions e WHERE e.trade_id=t.id)"
             ),
+            "incomplete": "t.deleted=0 AND t.closed IS NULL",
             "unfilled": "t.deleted=0 AND t.closed IS NULL AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.trade_id=t.id)",
             "deleted": "t.deleted=1",
         }

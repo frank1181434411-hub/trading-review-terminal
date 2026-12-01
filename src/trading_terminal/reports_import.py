@@ -50,7 +50,7 @@ class Tables(HTMLParser):
             self.row = self.cell = None
 
 
-def parse_mt4_report(path, zone):
+def tables_from(path):
     payload = Path(path).read_bytes()
     for encoding in ("utf-8-sig", "utf-16", "gb18030", "cp1252"):
         try:
@@ -62,8 +62,30 @@ def parse_mt4_report(path, zone):
         raise ValueError("无法识别 HTML 报告编码")
     table = Tables()
     table.feed(text)
+    return table.rows
+
+
+def parse_mapped_report(path, mapping, required):
+    table = tables_from(path)
+    for index, header in enumerate(table):
+        mapped = [mapping.get(field, field) for field in header]
+        if set(required).issubset(mapped):
+            columns = [name for name in mapped if name]
+            if len(columns) != len(set(columns)):
+                raise ValueError("HTML 报告映射后存在重复列")
+            external = mapped.index("execution_id")
+            data = [
+                dict(zip(header, values))
+                for values in table[index + 1 :]
+                if len(values) == len(header) and values[external]
+            ]
+            return header, data
+    raise ValueError("HTML 报告没有包含所需字段的表格，请确认表头映射")
+
+
+def parse_mt4_report(path, zone):
     result, header = [], None
-    for row in table.rows:
+    for row in tables_from(path):
         flat = [field.casefold() for field in row]
         if len(flat) >= 14 and flat[:5] in (
             ["ticket", "open time", "type", "size", "item"],

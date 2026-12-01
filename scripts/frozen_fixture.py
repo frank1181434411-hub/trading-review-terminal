@@ -116,7 +116,41 @@ def first(window):
 
 
 def second(window):
+    from trading_terminal.backup import backup, restore
     from trading_terminal.calendars import describe_session
+    from trading_terminal.store import Store
+
+    assert "rate_day" in Store.cash.__code__.co_varnames
+    store = window.store
+    snapshot = backup(store.db, ROOT / "audit-backups")
+    from contextlib import closing
+    import sqlite3
+
+    with closing(sqlite3.connect(snapshot)) as database:
+        database.execute("INSERT INTO settings VALUES ('mod/untrusted-qa','true')")
+        database.commit()
+    restore(store.db, snapshot)
+    assert store.setting("mod/untrusted-qa") is None
+    from trading_terminal.market import cache_rows, indexed, viewport
+    from trading_terminal.replay import Rules
+    from trading_terminal.strategy_worker import run_strategy
+    from trading_terminal.tasks import Task
+    from decimal import Decimal
+    import MetaTrader5
+
+    assert MetaTrader5.__version__
+    bars = [
+        {"timestamp": f"2025-05-29T00:0{index}:00+00:00", "open": 10, "high": 11, "low": 9, "close": 10}
+        for index in range(3)
+    ]
+    cache_rows(window.store, bars, "QA", "打包测试夹具", "1m")
+    assert len(viewport(window.store, indexed(window.store)[0]["id"], bars[-1]["timestamp"])) == 3
+    replay = select(window, "行情回放")
+    assert not replay.jump_button.isEnabled()
+    program = ROOT / "verify_strategy.py"
+    program.write_text("def on_bar(bar, state):\n    return {'action': 'hold'}\n", encoding="utf-8")
+    config = Rules(*(Decimal(value) for value in (100, 1, 1, 1, 1, 0, 1)), False, lambda stamp: stamp[:10])
+    assert run_strategy(program, bars, config, Task())["余额"] == "100"
 
     assert describe_session(date(2025, 7, 3), "XNYS", {}) == "提前收盘"
     assert window.account_record()["name"] == "EXE test"

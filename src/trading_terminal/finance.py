@@ -41,7 +41,7 @@ class Result:
         }
 
 
-def calculate(legs, direction, factor, initial_risk=None, added_risk=None):
+def calculate(legs, direction, factor, initial_risk=None, added_risk=None, *, exchange=None):
     from datetime import datetime
 
     factor = number(factor)
@@ -89,6 +89,11 @@ def calculate(legs, direction, factor, initial_risk=None, added_risk=None):
         slip = execution_slippage(leg, direction, factor)
         tax = number(leg.get("tax") or 0)
         commission = number(leg.get("commission") or 0)
+        if exchange is not None and any((realized, fee, spread, slip, swap, adjustment, tax, commission)):
+            rate = exchange(time)
+            realized, fee, spread, slip, swap, adjustment, tax, commission = (
+                amount * rate for amount in (realized, fee, spread, slip, swap, adjustment, tax, commission)
+            )
         result.fee += fee
         result.tax += tax
         result.commission += commission

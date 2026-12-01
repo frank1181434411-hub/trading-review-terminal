@@ -5,7 +5,16 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from PySide6.QtCore import QLibraryInfo, QLocale, QSignalBlocker, QThreadPool, QTimer, QTranslator, Qt
+from PySide6.QtCore import (
+    QLibraryInfo,
+    QLocale,
+    QLockFile,
+    QSignalBlocker,
+    QThreadPool,
+    QTimer,
+    QTranslator,
+    Qt,
+)
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -321,13 +330,22 @@ def run(args):
     locale = QLocale(QLocale.Language.Chinese, QLocale.Country.China)
     QLocale.setDefault(locale)
     translator = QTranslator(app)
-    if translator.load(locale, "qtbase", "_", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+    translations = [QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)]
+    if getattr(sys, "frozen", False):
+        translations.insert(0, str(Path(sys._MEIPASS) / "translations"))
+    if any(translator.load(locale, "qtbase", "_", folder) for folder in translations):
         app.installTranslator(translator)
     app.setApplicationName(TITLE)
     root = workspace(args)
     logs = root / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=logs / "terminal.log", level=logging.INFO, encoding="utf-8")
+    lock = QLockFile(str(root / "logs" / "workspace.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        if not args.smoke:
+            alert(None, "工作区已打开", "请关闭同一工作区的其他窗口，或使用独立工作区。")
+        return 1
     try:
         window = Window(root, args.safe_mode)
     except Exception as exc:

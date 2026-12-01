@@ -157,7 +157,17 @@ class Reporting:
                     }
                     if not matches(candidate, filters):
                         continue
-                    fx = self.store.rate(row["currency"], currency, day, conn=conn)
+                    amounts = result
+                    if row["currency"] != currency:
+                        _, legs = self.store.details(key, conn)
+
+                        def exchange(stamp):
+                            return self.store.rate(
+                                row["currency"], currency, local_day(stamp, zone), conn=conn
+                            )
+
+                        converted, _ = calculate(legs, row["direction"], row["factor"], exchange=exchange)
+                        amounts = converted.payload()
                     for field in (
                         "gross",
                         "net",
@@ -169,7 +179,7 @@ class Reporting:
                         "swap",
                         "adjustment",
                     ):
-                        result[field] = number(result.get(field, 0)) * fx
+                        result[field] = number(amounts.get(field, 0))
                     found.append(
                         {
                             **candidate,

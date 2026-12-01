@@ -3,6 +3,7 @@ from collections import defaultdict
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, LineChart, PieChart, Reference
@@ -160,7 +161,7 @@ def export_xlsx(
     if start is None and end is None and not filters:
         for account in accounts:
             offset = 0
-            while page := reporting.store.trades(account, status="open", offset=offset, limit=500):
+            while page := reporting.store.trades(account, status="incomplete", offset=offset, limit=500):
                 for trade in page:
                     task.check()
                     result = json.loads(trade["result"])
@@ -260,15 +261,12 @@ def export_xlsx(
             current.column_dimensions[get_column_letter(cell.column)].width = 24
     task.report(0, 0, "正在压缩 Excel 文件")
     path.parent.mkdir(parents=True, exist_ok=True)
-    created = False
-    try:
-        with path.open("xb") as output:
-            created = True
-            book.save(output)
-        task.check()
-    except BaseException:
-        if created:
-            path.unlink(missing_ok=True)
-        raise
+    if path.exists():
+        raise FileExistsError(path)
+    with TemporaryDirectory(prefix=".excel-", dir=path.parent) as folder:
+        staged = Path(folder) / path.name
+        book.save(staged)
+        task.commit_boundary()
+        staged.rename(path)
     reporting.store.emit("data_exported", path=str(path), count=len(records))
     return len(records)

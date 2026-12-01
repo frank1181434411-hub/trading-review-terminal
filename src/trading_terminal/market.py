@@ -108,7 +108,7 @@ def cache_rows(
                     flush(conn)
             if not count or (verified and count < 2):
                 raise ValueError("行情为空或真实历史行情少于两根 K 线")
-            task.check()
+            task.commit_boundary()
             with store.db.write() as conn:
                 key = conn.execute(
                     """INSERT INTO market_index(source,symbol,resolution,first,last,path,price_basis,feed_verified,source_specs)

@@ -1,8 +1,13 @@
 import sqlite3
+import re
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
+
+
+SCREENSHOT = re.compile(r"[a-f0-9]{32}\.png\Z", re.IGNORECASE)
 
 
 def check(conn):
@@ -32,17 +37,33 @@ def restore(database, path):
     path = Path(path).resolve(strict=True)
     if path == database.path:
         raise ValueError("请选择独立的备份文件")
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
-        check(source)
-        version = source.execute("SELECT version_num FROM alembic_version").fetchone()
-        with database.read() as current:
-            target_version = current.execute("SELECT version_num FROM alembic_version").fetchone()
-            if version != target_version:
-                raise ValueError("备份数据库版本与当前版本不同")
-        recovery = backup(database, database.path.parent / "before-restore")
-        with database.read() as target:
-            source.backup(target)
-            check(target)
+    with TemporaryDirectory(prefix=".restore-", dir=database.path.parent) as scratch:
+        staged = Path(scratch) / "staged.sqlite3"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
+            source.execute("PRAGMA trusted_schema=OFF")
+            check(source)
+            version = source.execute("SELECT version_num FROM alembic_version").fetchone()
+            with database.read() as current:
+                target_version = current.execute("SELECT version_num FROM alembic_version").fetchone()
+                if version != target_version:
+                    raise ValueError("备份数据库版本与当前版本不同")
+                permissions = current.execute(
+                    "SELECT key,value FROM settings WHERE key='mods' OR key LIKE 'mod/%'"
+                ).fetchall()
+            with closing(sqlite3.connect(staged)) as working:
+                source.backup(working)
+                working.execute("PRAGMA trusted_schema=OFF")
+                filenames = working.execute("SELECT filename FROM screenshots").fetchall()
+                if any(not isinstance(name, str) or not SCREENSHOT.fullmatch(name) for (name,) in filenames):
+                    raise ValueError("备份包含不受支持的截图文件名")
+                working.execute("DELETE FROM settings WHERE key='mods' OR key LIKE 'mod/%'")
+                working.executemany("INSERT INTO settings VALUES(?,?)", permissions)
+                working.commit()
+                check(working)
+                recovery = backup(database, database.path.parent / "before-restore")
+                with database.read() as target:
+                    working.backup(target)
+                    check(target)
     return recovery
 
 

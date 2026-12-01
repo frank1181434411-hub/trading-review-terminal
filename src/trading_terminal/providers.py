@@ -6,6 +6,7 @@ from typing import Protocol
 from openpyxl import load_workbook
 
 from .store import now
+from .tasks import Task
 
 REQUIRED = ("external_id", "execution_id", "code", "direction", "timestamp", "side", "qty", "price")
 
@@ -73,13 +74,24 @@ class MetaTrader:
 
 def read_file(path, mapping=None, zone=None):
     path = Path(path)
+    mapping = mapping or {}
+    if not isinstance(mapping, dict):
+        raise ValueError("字段映射必须是 JSON 对象")
     if path.suffix.lower() in {".html", ".htm"}:
-        from .reports_import import parse_mt4_report
+        from .reports_import import parse_mapped_report, parse_mt4_report
 
-        if not zone:
-            raise ValueError("MT4 报告需要指定经纪商时间的 IANA 时区")
-        return parse_mt4_report(path, zone)
-    if path.suffix.lower() == ".xlsx":
+        if not mapping:
+            try:
+                headers, data = parse_mapped_report(path, mapping, REQUIRED)
+            except ValueError:
+                if not zone:
+                    raise ValueError(
+                        "MT4 报告需要经纪商时间的 IANA 时区，其他 HTML 格式需要表头映射"
+                    ) from None
+                return parse_mt4_report(path, zone)
+        else:
+            headers, data = parse_mapped_report(path, mapping, REQUIRED)
+    elif path.suffix.lower() == ".xlsx":
         book = load_workbook(path, read_only=True, data_only=True)
         try:
             cells = book.active.values
@@ -93,10 +105,7 @@ def read_file(path, mapping=None, zone=None):
             headers = reader.fieldnames or ()
             data = list(reader)
     else:
-        raise ValueError("请选择 CSV 或 XLSX")
-    mapping = mapping or {}
-    if not isinstance(mapping, dict):
-        raise ValueError("字段映射必须是 JSON 对象")
+        raise ValueError("请选择 HTML、CSV 或 XLSX")
     columns = [mapping.get(k, k) for k in headers if k not in ("", None)]
     if len(set(columns)) != len(columns):
         raise ValueError("字段映射后存在重复的表头")
@@ -115,8 +124,10 @@ def read_file(path, mapping=None, zone=None):
     return remapped
 
 
-def import_executions(store, account, path, source, data):
-    if not source.strip() or source == "manual":
+def import_executions(store, account, path, source, data, *, task=None):
+    task = task or Task()
+    source = source.strip()
+    if not source or source == "manual":
         raise ValueError("请输入独立的数据来源名称")
     instruments = {row["code"]: row["id"] for row in store.list("instruments")}
     count = 0
@@ -124,6 +135,7 @@ def import_executions(store, account, path, source, data):
 
     order = []
     for index, item in enumerate(data, 2):
+        task.check()
         try:
             timestamp = utc(item["timestamp"])
         except ValueError as exc:
@@ -131,7 +143,11 @@ def import_executions(store, account, path, source, data):
         order.append((timestamp, index, item))
     order.sort(key=lambda item: (item[0], item[1]))
     with store.db.write() as conn:
-        for _, index, data in order:
+        for visited, (_, index, data) in enumerate(order):
+            if visited % 100 == 0:
+                task.report(visited, len(order), "正在原子导入成交")
+            else:
+                task.check()
             try:
                 ext = str(data["external_id"] or "").strip()
                 if not ext:
@@ -140,7 +156,22 @@ def import_executions(store, account, path, source, data):
                 if not ref:
                     raise ValueError("成交外部编号为空")
                 instrument = instruments[str(data["code"]).strip().upper()]
-                direction = int(data["direction"])
+                raw_direction = str(data["direction"]).strip().casefold()
+                direction_aliases = {"buy": 1, "sell": -1, "买": 1, "卖": -1, "多": 1, "空": -1}
+                direction = (
+                    direction_aliases[raw_direction]
+                    if raw_direction in direction_aliases
+                    else int(raw_direction)
+                )
+                raw_side = str(data["side"]).strip().casefold()
+                side_aliases = {
+                    "开仓": "open",
+                    "加仓": "open",
+                    "平仓": "close",
+                    "平今": "close",
+                    "平昨": "close",
+                }
+                data = {**data, "side": side_aliases.get(raw_side, raw_side)}
                 row = conn.execute(
                     """SELECT id,instrument_id,direction FROM trades WHERE account_id=?
                                     AND source=? AND external_id=?""",
@@ -163,6 +194,7 @@ def import_executions(store, account, path, source, data):
                 count += 1
             except Exception as exc:
                 raise ValueError(f"第 {index} 行 {exc}") from exc
+        task.commit_boundary()
         conn.execute(
             "INSERT INTO imports VALUES(NULL,?,?,?,?,?)", (account, source, Path(path).name, now(), count)
         )

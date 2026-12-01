@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QProgressDialog, QVBoxLayout, QWidget
 
 from ..ai import prepare, save
+from ..deals_sync import fetch_deals
 from ..excel import export_xlsx
 from ..market import cache_bars, indexed
 from ..market_sync import synchronize
@@ -33,6 +34,7 @@ class Interchange(QWidget):
                 button("缓存真实本地 K 线", self.market_file),
                 button("行情缓存目录索引", self.market_index),
                 button("同步 MT5 历史行情", self.sync_market),
+                button("导入 MT5 成交", self.sync_deals),
             )
         )
         if host.plugins.registered("importer") or host.plugins.registered("exporter"):
@@ -84,9 +86,13 @@ class Interchange(QWidget):
             if confirm(self, "确认 MOD 导入", f"{name} 返回 {len(data)} 行，导入到当前账户？"):
                 self.host.background(
                     "导入 MOD 成交",
-                    lambda: import_executions(self.host.store, account, path, "mod:" + name, data),
+                    lambda task: import_executions(
+                        self.host.store, account, path, "mod:" + name, data, task=task
+                    ),
                     self.imported,
                     modal=True,
+                    cancellable=True,
+                    with_task=True,
                 )
 
         self.host.background("读取 MOD 文件", lambda: list(reader(Path(path))), preview, modal=True)
@@ -157,6 +163,53 @@ class Interchange(QWidget):
                 cancellable=True,
                 with_task=True,
             )
+
+    def sync_deals(self):
+        account = self.host.account()
+        if not account:
+            message(self, "导入 MT5 成交", "请先创建本地账户。")
+            return
+        end = datetime.now(UTC).replace(microsecond=0)
+        values = {}
+        fields = [
+            ("start", "开始时间（含 UTC 偏移）", (end - timedelta(days=30)).isoformat(), None, utc),
+            ("end", "结束时间（含 UTC 偏移）", end.isoformat(), None, utc),
+            ("path", "MT5 终端路径（留空自动查找）", ""),
+        ]
+        if not form(self, "读取 MT5 历史成交", fields, values.update):
+            return
+
+        def work(task):
+            return fetch_deals(
+                datetime.fromisoformat(utc(values["start"])),
+                datetime.fromisoformat(utc(values["end"])),
+                values["path"] or None,
+                task,
+            )
+
+        def preview(result):
+            source, records = result
+            if not records:
+                message(self, "MT5 成交", "该时段没有可导入的买卖成交。")
+                return
+            target = self.host.account_record_by_id(account)["name"]
+            if confirm(
+                self,
+                "确认导入 MT5 成交",
+                f"来源 {source}\n本地账户 {target}\n{len(records):,} 笔。请确认包含所选持仓的完整开仓历史。",
+            ):
+                self.host.background(
+                    "导入 MT5 成交",
+                    lambda task: import_executions(
+                        self.host.store, account, "MT5", source, records, task=task
+                    ),
+                    self.imported,
+                    modal=True,
+                    cancellable=True,
+                    with_task=True,
+                )
+
+        self.host.background("读取 MT5 历史成交", work, preview, cancellable=True, with_task=True)
 
     def sync_market(self):
         end = datetime.now(UTC).replace(second=0, microsecond=0)
@@ -241,9 +294,13 @@ class Interchange(QWidget):
             ):
                 self.host.background(
                     "导入成交",
-                    lambda: import_executions(self.host.store, account, path, input_data["source"], data),
+                    lambda task: import_executions(
+                        self.host.store, account, path, input_data["source"], data, task=task
+                    ),
                     self.imported,
                     modal=True,
+                    cancellable=True,
+                    with_task=True,
                 )
 
         self.host.background(

@@ -4,7 +4,16 @@ from decimal import Decimal
 
 import pyqtgraph as pg
 from PySide6.QtCore import QDate, Qt
-from PySide6.QtWidgets import QDateEdit, QLabel, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QDateEdit,
+    QLabel,
+    QMenu,
+    QSplitter,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ..calendars import archive_path, describe_session
 from ..finance import ZERO, ratio
@@ -63,6 +72,8 @@ class Analytics(QWidget):
             self.tree.setHeaderLabels(["年 / 月 / 周片段 / 日 / 交易 / 成交"])
             self.tree.itemActivated.connect(self.go_to_day)
             self.tree.itemExpanded.connect(self.load_legs)
+            self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.tree.customContextMenuRequested.connect(self.period_menu)
             layout.addLayout(
                 ribbon(
                     self.day, button("编辑总结 / 归档", self.edit_period), button("进入下一日", self.next_day)
@@ -214,11 +225,47 @@ class Analytics(QWidget):
                 if prefix not in nodes:
                     node = QTreeWidgetItem(nodes[prefix[:-1]], [prefix[-1]])
                     nodes[prefix] = node
+                    node.setData(
+                        0, Qt.ItemDataRole.UserRole + 2, ("年月周日"[size - 1], row["date"].isoformat())
+                    )
                     if size == 4:
                         node.setData(0, Qt.ItemDataRole.UserRole, row["date"].isoformat())
             trade = QTreeWidgetItem(nodes[path], [f"#{row['id']} · {row['code']} · {show(row['net'])}"])
             trade.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
             trade.setData(0, Qt.ItemDataRole.UserRole + 1, row["id"])
+
+    def period_menu(self, point):
+        node = self.tree.itemAt(point)
+        if not self.host.account():
+            return
+        data = node.data(0, Qt.ItemDataRole.UserRole + 2) if node else None
+        kind, stamp = data or (self.period, self.day.date().toPython().isoformat())
+        day = date.fromisoformat(stamp)
+        menu = QMenu(self)
+        menu.addAction("重新打开周期", lambda: self.open_period(kind, day))
+        record = self.host.reporting.period(self.host.account(), kind, day)
+        if record.get("archived"):
+            menu.addAction("撤销归档", lambda: self.reopen_period(kind, day, record))
+        menu.addAction("补录交易", lambda: self.backfill(day))
+        menu.exec(self.tree.viewport().mapToGlobal(point))
+
+    def open_period(self, kind, day):
+        for i in range(self.host.nav.count()):
+            item = self.host.nav.item(i)
+            page = self.host.stacked.widget(item.data(Qt.ItemDataRole.UserRole))
+            if isinstance(page, Analytics) and page.period == kind:
+                page.day.setDate(qdate(day))
+                self.host.nav.setCurrentRow(i)
+                return
+
+    def reopen_period(self, kind, day, record):
+        if confirm(self, "撤销归档", f"重新打开 {day} 所属的{kind}度复盘并保留已有内容？"):
+            self.host.reporting.period(self.host.account(), kind, day, {**record, "archived": False})
+            self.refresh()
+
+    def backfill(self, day):
+        self.host.journal.create(day)
+        self.refresh()
 
     def load_legs(self, item):
         trade = item.data(0, Qt.ItemDataRole.UserRole + 1)

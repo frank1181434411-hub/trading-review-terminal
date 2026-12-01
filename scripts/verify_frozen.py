@@ -1,5 +1,6 @@
 """Exercise the actual frozen Qt app in an isolated workspace via a test-only external MOD."""
 
+import argparse
 import hashlib
 import json
 import shutil
@@ -10,11 +11,11 @@ from pathlib import Path
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = ROOT / "dist" / "TradingReviewTerminal" / "TradingReviewTerminal.exe"
+EXE = ROOT / "dist" / "v1.1.0" / "TradingReviewTerminal" / "TradingReviewTerminal.exe"
 
 
-def invoke(workspace, *flags):
-    completed = subprocess.run([str(EXE), "--workspace", str(workspace), *flags], timeout=65)
+def invoke(exe, workspace, *flags):
+    completed = subprocess.run([str(exe), "--workspace", str(workspace), *flags], timeout=100)
     if completed.returncode:
         logfile = workspace / "logs" / "terminal.log"
         error = logfile.read_text(encoding="utf-8") if logfile.exists() else ""
@@ -22,9 +23,14 @@ def invoke(workspace, *flags):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exe", type=Path, default=EXE)
+    exe = parser.parse_args().exe.resolve()
     workspace = ROOT / "build" / ("verify-frozen-" + uuid4().hex[:8])
     workspace.mkdir(parents=True)
-    invoke(workspace, "--smoke")
+    invoke(exe, workspace, "--smoke")
+    assert (exe.parent / "_internal" / "translations" / "qtbase_zh_CN.qm").is_file()
+    assert len(list((workspace / "backups" / "automatic").glob("*.sqlite3"))) == 1
     location = workspace / "mods" / "frozen_verifier"
     location.mkdir(parents=True)
     manifest = {
@@ -53,14 +59,16 @@ def main():
     with sqlite3.connect(workspace / "data" / "terminal.sqlite3") as conn:
         conn.execute("INSERT INTO settings VALUES(?,?)", ("mod/frozen_verifier", json.dumps(digest)))
     for stage in ("first", "second"):
-        invoke(workspace)
+        invoke(exe, workspace)
         marker = workspace / f"{stage}.json"
         if not marker.exists():
             error = workspace / "verify-error.txt"
             raise RuntimeError(error.read_text(encoding="utf-8") if error.exists() else f"Missing {marker}")
         print(marker.read_text(encoding="utf-8"))
-    invoke(workspace, "--safe-mode", "--smoke")
-    print("Windows EXE startup, account, trade, XLSX, restart, outside MOD page and metric: passed")
+    invoke(exe, workspace, "--safe-mode", "--smoke")
+    print(
+        "Windows EXE startup, account, trade, XLSX, restart, outside MOD page/metric, Parquet, replay gate and strategy subprocess: passed"
+    )
     print(workspace)
 
 
