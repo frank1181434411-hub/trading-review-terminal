@@ -19,6 +19,9 @@ def invoke(exe, workspace, *flags):
     if completed.returncode:
         logfile = workspace / "logs" / "terminal.log"
         error = logfile.read_text(encoding="utf-8") if logfile.exists() else ""
+        trace = workspace / "verify-error.txt"
+        if trace.is_file():
+            error += "\n" + trace.read_text(encoding="utf-8")
         raise RuntimeError(f"Frozen app failed ({completed.returncode})\n{error}")
 
 

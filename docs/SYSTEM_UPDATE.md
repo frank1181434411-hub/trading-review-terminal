@@ -19,3 +19,16 @@ MT5 同步保存有效合约规格与报价来源。真实 Tick 样本优先生�
 ## 界面与发行
 
 新增截图多选上传、双击及滚轮缩放、标签分组搜索、周期树右键补录和撤销归档、账户与交易所时区联动。发布目录按版本隔离，Qt 简体中文资源随包安装。主数据库、截图、外部 MOD 继续使用工作区；仅运行时资源位于 _internal。
+
+## 主要修改文件
+
+| 模块 | 文件 |
+| --- | --- |
+| 输入与编辑 | src/trading_terminal/numeric.py、ui/common.py、ui/trade_dialog.py |
+| 账务与迁移 | accounting.py、finance.py、store.py、periods.py、migrations/versions/0003_accounting.py |
+| 后台、行情和恢复 | tasks.py、market.py、backup.py、bundle_backup.py、excel.py、ui/network.py |
+| 数据同步、回放与策略 | providers.py、reports_import.py、market_sync.py、deals_sync.py、replay.py、strategy_worker.py、ui/history.py |
+| 界面 | ui/journal.py、ui/analytics.py、ui/image_view.py、ui/tag_picker.py、ui/settings.py |
+| 发行与验证 | build_exe.py、scripts/package_windows.py、scripts/verify_frozen.py、tests |
+
+Python 模块路径以 src/trading_terminal 为基准。逐条状态见需求追踪、测试报告和已知限制。

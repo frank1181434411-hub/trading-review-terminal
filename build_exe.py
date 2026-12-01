@@ -23,6 +23,7 @@ def main():
         "-m",
         "PyInstaller",
         "--noconfirm",
+        "--clean",
         "--onedir",
         "--distpath",
         str(DIST),
