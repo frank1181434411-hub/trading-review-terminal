@@ -1,0 +1,146 @@
+import csv
+from datetime import timezone
+from pathlib import Path
+from typing import Protocol
+
+from openpyxl import load_workbook
+
+from .store import now
+
+REQUIRED = ("external_id", "code", "direction", "timestamp", "side", "qty", "price")
+
+
+class DataProvider(Protocol):
+    def orders(self, start, end): ...
+    def deals(self, start, end): ...
+    def ticks(self, symbol, start, end): ...
+    def bars(self, symbol, start, end): ...
+    def cash(self, start, end): ...
+
+
+class MetaTrader:
+    def __init__(self, path=None):
+        import MetaTrader5
+        self.api = MetaTrader5
+        self.path = path
+
+    def __enter__(self):
+        options = {"timeout": 5000}
+        if self.path:
+            options["path"] = self.path
+        if not self.api.initialize(**options):
+            raise ConnectionError(f"MT5 初始化失败 {self.api.last_error()[0]}")
+        if self.api.account_info() is None:
+            self.api.shutdown()
+            raise ConnectionError("MT5 未识别已登录账户")
+        return self
+
+    def __exit__(self, *error):
+        self.api.shutdown()
+
+    def request(self, name, *args):
+        value = getattr(self.api, name)(*args)
+        if value is None:
+            raise ConnectionError(f"{name} 失败 {self.api.last_error()[0]}")
+        return value
+
+    def interval(self, start, end):
+        if not start.utcoffset() == timezone.utc.utcoffset(start) or not (
+            end.utcoffset() == timezone.utc.utcoffset(end) and end > start
+        ):
+            raise ValueError("请指定正向 UTC 时间区间")
+        return start, end
+
+    def orders(self, start, end):
+        return self.request("history_orders_get", *self.interval(start, end))
+
+    def deals(self, start, end):
+        return self.request("history_deals_get", *self.interval(start, end))
+
+    def ticks(self, symbol, start, end):
+        return self.request("copy_ticks_range", symbol, *self.interval(start, end), self.api.COPY_TICKS_ALL)
+
+    def bars(self, symbol, start, end):
+        return self.request("copy_rates_range", symbol, self.api.TIMEFRAME_M1, *self.interval(start, end))
+
+    def cash(self, start, end):
+        return [deal for deal in self.deals(start, end)
+                if deal.type not in {self.api.DEAL_TYPE_BUY, self.api.DEAL_TYPE_SELL}]
+
+
+def read_file(path, mapping=None):
+    path = Path(path)
+    if path.suffix.lower() == ".xlsx":
+        book = load_workbook(path, read_only=True, data_only=True)
+        try:
+            cells = book.active.values
+            headers = next(cells)
+            data = [dict(zip(headers, row)) for row in cells if any(value is not None for value in row)]
+        finally:
+            book.close()
+    elif path.suffix.lower() == ".csv":
+        with path.open(encoding="utf-8-sig", newline="") as source:
+            reader = csv.DictReader(source)
+            headers = reader.fieldnames or ()
+            data = list(reader)
+    else:
+        raise ValueError("请选择 CSV 或 XLSX")
+    mapping = mapping or {}
+    remapped = [{mapping.get(k, k): v for k, v in row.items()} for row in data]
+    fields = set(mapping.get(k, k) for k in headers)
+    missing = set(REQUIRED) - fields
+    if missing:
+        raise ValueError("缺少必要字段 " + "、".join(sorted(missing)))
+    return remapped
+
+
+def import_executions(store, account, path, source, data):
+    if not source.strip() or source == "manual":
+        raise ValueError("请输入独立的数据来源名称")
+    instruments = {row["code"]: row["id"] for row in store.list("instruments")}
+    count = 0
+    from .store import utc
+    order = sorted(enumerate(data, 2), key=lambda item: utc(item[1]["timestamp"]))
+    with store.db.write() as conn:
+        for index, data in order:
+            try:
+                ext = str(data["external_id"] or "").strip()
+                if not ext:
+                    raise ValueError("主交易外部编号为空")
+                ref = str(data.get("execution_id") or "").strip() or (
+                    utc(data["timestamp"]) + "|" + str(data["side"]) + "|" +
+                    str(data["qty"]) + "|" + str(data["price"])
+                )
+                instrument = instruments[str(data["code"]).strip().upper()]
+                direction = int(data["direction"])
+                row = conn.execute("""SELECT id,instrument_id,direction FROM trades WHERE account_id=?
+                                    AND source=? AND external_id=?""", (account, source, ext)).fetchone()
+                if row is None:
+                    trade = store.trade(account, instrument, direction, source=source, external=ext, conn=conn)
+                else:
+                    trade, asset, side = row
+                    if (asset, side) != (instrument, direction):
+                        raise ValueError("外部主交易编号已关联其他方向或品种")
+                if conn.execute("SELECT 1 FROM executions WHERE trade_id=? AND source=? AND external_id=?",
+                                (trade, source, ref)).fetchone():
+                    continue
+                store.execution(trade, {**data, "source": source, "external_id": ref}, conn=conn)
+                count += 1
+            except Exception as exc:
+                raise ValueError(f"第 {index} 行 {exc}") from exc
+        conn.execute("INSERT INTO imports VALUES(NULL,?,?,?,?,?)", (account, source, Path(path).name, now(), count))
+    store.emit("data_imported", account=account, count=count)
+    return count
+
+
+def probe():
+    try:
+        with MetaTrader() as mt:
+            print("MT5 terminal version", mt.api.version())
+            print("MT5 connected. Market coverage requires an explicit symbol and time range.")
+    except (ImportError, ConnectionError) as exc:
+        print(exc)
+
+
+if __name__ == "__main__":
+    probe()
