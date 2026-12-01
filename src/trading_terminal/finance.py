@@ -1,19 +1,11 @@
 from dataclasses import asdict, dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from math import sqrt
 from statistics import stdev
 
+from .numeric import number as number
+
 ZERO = Decimal(0)
-
-
-def number(value):
-    try:
-        result = Decimal(str(value))
-    except InvalidOperation as exc:
-        raise ValueError(f"无效数值 {value}") from exc
-    if not result.is_finite():
-        raise ValueError("数值必须有限")
-    return result
 
 
 def ratio(a, b):

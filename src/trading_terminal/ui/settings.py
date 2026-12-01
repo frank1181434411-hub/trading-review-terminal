@@ -10,6 +10,15 @@ from ..backup import backup, check, migrate_database, restore
 from ..extensions import DEFINITION_TYPES, FIELD_TYPES, Extensions
 from ..finance import number
 from ..store import rows
+from ..numeric import (
+    MONEY,
+    POSITIVE,
+    REQUIRED_MONEY,
+    REQUIRED_NONNEGATIVE,
+    REQUIRED_POSITIVE,
+    RISK,
+    FieldError,
+)
 from .common import Grid, button, confirm, form, guarded, message, ribbon
 
 MARKETS = ("黄金及贵金属", "外汇", "股票", "股指", "商品期货", "股指期货", "自定义")
@@ -104,12 +113,12 @@ class Settings(QWidget):
         fields = [
             ("name", "账户名称", ""),
             ("kind", "账户类型", "模拟", ("实盘", "模拟", "回测")),
-            ("initial", "初始资金", "0"),
+            ("initial", "初始资金", "0", REQUIRED_NONNEGATIVE),
             ("currency", "基础结算货币", "CNY"),
             ("zone", "统计时区（IANA）", "Asia/Shanghai"),
             ("platform", "交易平台", ""),
-            ("fee", "默认手续费", "0"),
-            ("risk", "默认风险金额", "0"),
+            ("fee", "默认手续费", "0", MONEY),
+            ("risk", "默认风险金额", "0", RISK),
             ("notes", "备注", "", "long"),
         ]
         saved = []
@@ -129,7 +138,7 @@ class Settings(QWidget):
             ("name", "品种名称", ""),
             ("market", "市场", MARKETS[0], MARKETS),
             ("currency", "结算货币", "CNY"),
-            ("multiplier", "合约乘数", "1"),
+            ("multiplier", "合约乘数", "1", REQUIRED_POSITIVE),
         ]
 
         def save(data):
@@ -140,7 +149,15 @@ class Settings(QWidget):
             self,
             "品种设置",
             [(k, label, row.get(k, default), *types) for k, label, default, *types in fields]
-            + [(k, label, present.get(k, "1" if k == "size" else "")) for k, label in SPECS],
+            + [
+                (
+                    k,
+                    label,
+                    present.get(k, "1" if k == "size" else ""),
+                    POSITIVE if k in {"size", "tick", "point", "min_qty", "step"} else None,
+                )
+                for k, label in SPECS
+            ],
             save,
         ):
             self.refresh()
@@ -185,7 +202,10 @@ class Settings(QWidget):
 
     def rates(self):
         def save(data):
-            rates = json.loads(data["rates"])
+            try:
+                rates = json.loads(data["rates"])
+            except ValueError as exc:
+                raise FieldError("rates", "请检查汇率 JSON 格式") from exc
             if not isinstance(rates, dict) or any(
                 len(key.split("/")) != 2 or number(v) <= 0 for key, v in rates.items()
             ):
@@ -358,9 +378,9 @@ class Funds(QWidget):
         fields = [
             ("timestamp", "资金时间（含偏移）", stamp),
             ("kind", "类型", "入金", ("入金", "出金", "划转", "利息", "分红", "其他")),
-            ("amount", "金额", ""),
+            ("amount", "金额", "", REQUIRED_MONEY),
             ("recipient", "划转收款账户", None, choices),
-            ("incoming", "实际到账额（可选）", ""),
+            ("incoming", "实际到账额（可选）", "", MONEY),
             ("notes", "说明", "", "long"),
         ]
         if form(self, "新增资金流水", fields, lambda data: self.host.store.cash(account, **data)):

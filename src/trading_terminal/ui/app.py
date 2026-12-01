@@ -5,11 +5,10 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from PySide6.QtCore import QSignalBlocker, QThreadPool, QTimer, Qt
+from PySide6.QtCore import QLibraryInfo, QLocale, QSignalBlocker, QThreadPool, QTimer, QTranslator, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -28,7 +27,7 @@ from ..periods import Reporting
 from ..plugins import Plugins
 from ..store import Store
 from .analytics import Analytics
-from .common import Worker, button
+from .common import SelectionBox, Worker, button
 from .interchange import Interchange
 from .journal import Journal
 from .settings import Funds, Mods, Settings
@@ -59,7 +58,7 @@ class Window(QMainWindow):
         self.stacked = QStackedWidget()
         self.nav = QListWidget()
         self.nav.setObjectName("navigation")
-        self.account_picker = QComboBox()
+        self.account_picker = SelectionBox()
         self.account_picker.setMinimumWidth(170)
         self.clock = QLabel()
         self.clock.setObjectName("muted")
@@ -282,6 +281,11 @@ def workspace(args):
 
 def run(args):
     app = QApplication([])
+    locale = QLocale(QLocale.Language.Chinese, QLocale.Country.China)
+    QLocale.setDefault(locale)
+    translator = QTranslator(app)
+    if translator.load(locale, "qtbase", "_", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(translator)
     app.setApplicationName(TITLE)
     root = workspace(args)
     logs = root / "logs"

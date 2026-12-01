@@ -6,6 +6,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget
 
 from ..finance import number
+from ..numeric import RISK
 from .common import Grid, button, combo, confirm, form, message, ribbon
 from .trade_dialog import TradeDialog
 
@@ -155,8 +156,8 @@ class Journal(QWidget):
             [
                 ("instrument", "品种", None, [(i["code"] + "  " + i["name"], i["id"]) for i in instruments]),
                 ("direction", "方向", 1, [("做多", 1), ("做空", -1)]),
-                ("risk", "初始计划风险", account_settings.get("risk", "")),
-                ("added", "追加风险", ""),
+                ("risk", "初始计划风险", account_settings.get("risk", ""), RISK),
+                ("added", "追加风险", "", RISK),
             ],
             save,
         ):

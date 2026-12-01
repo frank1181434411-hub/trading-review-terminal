@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .finance import ZERO, calculate, number, planned_risk
 from .review_fields import STAGES
+from .numeric import FieldError
 
 
 def now():
@@ -17,9 +18,12 @@ def now():
 
 
 def utc(value):
-    value = datetime.fromisoformat(value) if isinstance(value, str) else value
-    if value is None or value.utcoffset() is None:
-        raise ValueError("成交时间必须含 UTC 偏移")
+    try:
+        value = datetime.fromisoformat(value) if isinstance(value, str) else value
+    except ValueError as exc:
+        raise FieldError("timestamp", "请输入含 UTC 偏移的时间，例如 2026-01-02T09:30:00+08:00") from exc
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise FieldError("timestamp", "时间必须含 UTC 偏移")
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
@@ -59,10 +63,17 @@ class Store:
             return rows(conn.execute(f"SELECT * FROM {table} ORDER BY id"))
 
     def account(self, name, kind, initial, currency, zone, platform="", fee=0, risk=0, notes="", key=None):
-        ZoneInfo(zone)
+        try:
+            ZoneInfo(zone)
+        except (ValueError, KeyError) as exc:
+            raise FieldError("zone", "请输入有效 IANA 时区，例如 Asia/Shanghai") from exc
         currency = currency.strip().upper()
-        if not name.strip() or len(currency) != 3 or kind not in {"实盘", "模拟", "回测"}:
-            raise ValueError("请填写账户名称、有效类别及三字母货币代码")
+        if not name.strip():
+            raise FieldError("name", "账户名称不能为空")
+        if not currency.isascii() or not currency.isalpha() or len(currency) != 3:
+            raise FieldError("currency", "请输入三字母货币代码")
+        if kind not in {"实盘", "模拟", "回测"}:
+            raise FieldError("kind", "账户类型无效")
         values = (
             name.strip(),
             kind,
@@ -89,7 +100,7 @@ class Store:
                         (key, key),
                     ).fetchone()
                 ):
-                    raise ValueError("已有交易或流水的账户不能更改基础结算货币")
+                    raise FieldError("currency", "已有交易或流水的账户不能更改基础结算货币")
                 conn.execute(
                     """UPDATE accounts SET name=?,kind=?,initial=?,currency=?,zone=?,
                                platform=?,fee=?,risk=?,notes=? WHERE id=?""",
@@ -304,7 +315,7 @@ class Store:
             if not legs or not number(result["qty"]) or record["deleted"]:
                 raise ValueError("标价只能用于仍有持仓的交易")
             if timestamp < legs[-1]["timestamp"] or timestamp > now():
-                raise ValueError("标记时间应不早于最新成交，也不能晚于现在")
+                raise FieldError("timestamp", "标记时间应不早于最新成交，也不能晚于现在")
             if price <= 0:
                 raise ValueError("估值价格必须为正")
             conn.execute(
@@ -338,7 +349,7 @@ class Store:
         amount = number(amount)
         timestamp = utc(timestamp)
         if kind in {"入金", "出金", "划转"} and amount <= 0:
-            raise ValueError("请以正数输入入金、出金或转出金额")
+            raise FieldError("amount", "请以正数输入入金、出金或转出金额")
         if kind not in {"入金", "出金", "划转", "利息", "分红", "其他"}:
             raise ValueError("资金类型无效")
         with self.db.write() as conn:
@@ -349,12 +360,12 @@ class Store:
                 )
                 return
             if recipient == account or recipient is None:
-                raise ValueError("请指定另一收款账户")
+                raise FieldError("recipient", "请指定另一收款账户")
             source = get(conn, "SELECT currency FROM accounts WHERE id=?", (account,))["currency"]
             target = get(conn, "SELECT currency FROM accounts WHERE id=?", (recipient,))["currency"]
             received = number(incoming) if incoming not in (None, "") else amount * self.rate(source, target)
             if received <= 0 or (source == target and received != amount):
-                raise ValueError("到账金额无效")
+                raise FieldError("incoming", "到账金额无效")
             transfer = uuid4().hex
             conn.executemany(
                 "INSERT INTO cash VALUES(NULL,?,?,?,?,?,?)",

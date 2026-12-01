@@ -1,7 +1,7 @@
 import json
 from decimal import Decimal
 
-from PySide6.QtCore import QObject, QRunnable, Signal, Qt
+from PySide6.QtCore import QObject, QRunnable, Signal, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -24,6 +24,39 @@ from PySide6.QtWidgets import (
 )
 
 
+from ..numeric import DecimalField, FieldError, format_number
+
+
+class SelectionBox(QComboBox):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class DecimalEdit(QLineEdit):
+    def __init__(self, default, spec):
+        super().__init__("" if default is None else str(default))
+        self.spec = spec
+        self.display(True)
+
+    def display(self, grouped):
+        raw = self.text().strip()
+        if raw and len(raw) <= 120:
+            try:
+                value = self.spec.parse(raw)
+                if len(value) <= 160:
+                    self.setText(format_number(value, grouped=grouped))
+            except ValueError:
+                pass
+
+    def focusInEvent(self, event):
+        self.display(False)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self.display(True)
+        super().focusOutEvent(event)
+
+
 def button(text, fn):
     control = QPushButton(text)
     control.clicked.connect(fn)
@@ -39,7 +72,7 @@ def ribbon(*widgets):
 
 
 def combo(options):
-    widget = QComboBox()
+    widget = SelectionBox()
     for item in options:
         if isinstance(item, tuple):
             widget.addItem(*item)
@@ -48,19 +81,35 @@ def combo(options):
     return widget
 
 
+def alert(parent, title, detail, icon=QMessageBox.Icon.Information):
+    box = QMessageBox(icon, title, str(detail), QMessageBox.StandardButton.Ok, parent)
+    box.button(QMessageBox.StandardButton.Ok).setText("确定")
+    box.exec()
+
+
 def message(parent, title, detail):
-    QMessageBox.information(parent, title, str(detail))
+    alert(parent, title, detail)
 
 
 def confirm(parent, title, detail):
-    return QMessageBox.question(parent, title, detail) == QMessageBox.StandardButton.Yes
+    box = QMessageBox(
+        QMessageBox.Icon.Question,
+        title,
+        detail,
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        parent,
+    )
+    box.button(QMessageBox.StandardButton.Yes).setText("是")
+    box.button(QMessageBox.StandardButton.No).setText("否")
+    box.setDefaultButton(QMessageBox.StandardButton.No)
+    return box.exec() == QMessageBox.StandardButton.Yes
 
 
 def guarded(parent, action):
     try:
         return action()
     except Exception as exc:
-        QMessageBox.warning(parent, "操作失败", str(exc))
+        alert(parent, "操作失败", str(exc), QMessageBox.Icon.Warning)
         return None
 
 
@@ -135,13 +184,20 @@ class Form(QDialog):
         self.setWindowTitle(title)
         self.resize(620, 520)
         self.fields = {}
+        self.labels = {}
+        self.validators = {}
+        self.invalid = None
         layout = QVBoxLayout(self)
         body = QWidget()
         form = QFormLayout(body)
         for item in fields:
             key, label, default = item[:3]
             kind = item[3] if len(item) > 3 else None
-            if kind == "long":
+            if len(item) > 4:
+                self.validators[key] = item[4]
+            if isinstance(kind, DecimalField):
+                widget = DecimalEdit(default, kind)
+            elif kind == "long":
                 widget = QPlainTextEdit(str(default or ""))
                 widget.setMaximumHeight(86)
             elif kind == "bool":
@@ -157,11 +213,14 @@ class Form(QDialog):
                 if kind == "password":
                     widget.setEchoMode(QLineEdit.EchoMode.Password)
             self.fields[key] = widget
-            form.addRow(label, widget)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(body)
-        layout.addWidget(scroll)
+            title = QLabel(label)
+            title.setWordWrap(True)
+            self.labels[key] = title
+            form.addRow(title, widget)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(body)
+        layout.addWidget(self.scroll)
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.error.setObjectName("error")
@@ -169,12 +228,16 @@ class Form(QDialog):
         actions = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        actions.button(QDialogButtonBox.StandardButton.Ok).setText("保存")
+        actions.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         actions.accepted.connect(self.accept)
         actions.rejected.connect(self.reject)
         layout.addWidget(actions)
         self.action = None
+        self.saved = False
+        self.baseline = self.data(validate=False)
 
-    def data(self):
+    def data(self, validate=True):
         data = {}
         for key, field in self.fields.items():
             if isinstance(field, QPlainTextEdit):
@@ -185,16 +248,49 @@ class Form(QDialog):
                 value = field.isChecked()
             else:
                 value = field.text().strip()
+            if isinstance(field, DecimalEdit) or validate:
+                try:
+                    if isinstance(field, DecimalEdit):
+                        value = field.spec.parse(value)
+                    if validate and key in self.validators:
+                        self.validators[key](value)
+                except ValueError as exc:
+                    if validate:
+                        raise FieldError(key, str(exc)) from exc
             data[key] = value
         return data
+
+    def reject(self):
+        if self.action is not None and not self.saved and self.data(validate=False) != self.baseline:
+            if not confirm(self, "放弃更改", "此表单有未保存的内容，确定放弃吗？"):
+                return
+        super().reject()
+
+    def flag(self, key, detail):
+        if self.invalid:
+            self.fields[self.invalid].setStyleSheet("")
+            self.labels[self.invalid].setStyleSheet("")
+        self.invalid = key if key in self.fields else None
+        if not self.invalid:
+            self.error.setText(detail)
+            return
+        field, label = self.fields[key], self.labels[key]
+        field.setStyleSheet("border: 1px solid #df6464;")
+        label.setStyleSheet("color: #df6464;")
+        self.error.setText(f"{label.text()} · {detail}")
+        field.setFocus()
+        if isinstance(field, QLineEdit):
+            field.selectAll()
+        QTimer.singleShot(0, lambda: self.scroll.ensureWidgetVisible(field))
 
     def accept(self):
         if self.action:
             try:
                 self.action(self.data())
             except Exception as exc:
-                self.error.setText(str(exc))
+                self.flag(getattr(exc, "field", None), str(exc))
                 return
+        self.saved = True
         super().accept()
 
 

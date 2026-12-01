@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
 from ..extensions import Extensions
 from ..finance import calculate, execution_slippage, number, unrealized
 from ..review_fields import STAGES
-from ..store import now
+from ..numeric import DecimalField, MONEY, NONNEGATIVE, POSITIVE, REQUIRED_POSITIVE, RISK, SCORE
+from ..store import now, utc
 from .common import Grid, button, combo, confirm, form, guarded, message, ribbon, show
 
 
@@ -196,11 +197,25 @@ class TradeDialog(QDialog):
             ("platform_pnl", "平台原始盈亏", ""),
         )
         fields = [
-            ("timestamp", "成交时间（ISO 8601，含偏移）", local.isoformat()),
+            ("timestamp", "成交时间（ISO 8601，含偏移）", local.isoformat(), None, utc),
             ("side", "开平", side, [("开仓 / 加仓", "open"), ("减仓 / 平仓", "close")]),
             ("execution_type", "类型", (leg.get("execution_type") or "").split("|")[0]),
         ]
-        fields.extend((k, label, leg.get(k, default)) for k, label, default in names)
+        fields.extend(
+            (
+                k,
+                label,
+                leg.get(k, default),
+                REQUIRED_POSITIVE
+                if k in {"qty", "price"}
+                else POSITIVE
+                if k in {"stop", "target", "reference"}
+                else NONNEGATIVE
+                if k == "spread"
+                else MONEY,
+            )
+            for k, label, default in names
+        )
         fields += [
             ("manual_slippage", "手动覆盖滑点", leg.get("manual_slippage", False), "bool"),
             ("notes", "备注", leg.get("notes", ""), "long"),
@@ -223,8 +238,8 @@ class TradeDialog(QDialog):
         last = self.store.mark(self.key)
         timestamp = datetime.now(self.host.zone()).isoformat()
         fields = [
-            ("price", "标记价格", last.get("price")),
-            ("timestamp", "标价时间（含 UTC 偏移）", timestamp),
+            ("price", "标记价格", last.get("price"), REQUIRED_POSITIVE),
+            ("timestamp", "标价时间（含 UTC 偏移）", timestamp, None, utc),
         ]
         if form(self, "手动估值", fields, lambda d: self.store.mark(self.key, **d)):
             self.refresh()
@@ -234,8 +249,8 @@ class TradeDialog(QDialog):
             self,
             "计划风险",
             [
-                ("risk", "初始计划风险", self.record["initial_risk"]),
-                ("added", "追加风险", self.record["added_risk"]),
+                ("risk", "初始计划风险", self.record["initial_risk"], RISK),
+                ("added", "追加风险", self.record["added_risk"], RISK),
             ],
             lambda d: self.store.set_risk(self.key, d["risk"], d["added"]),
         ):
@@ -243,7 +258,18 @@ class TradeDialog(QDialog):
 
     def review(self, stage):
         existing = self.store.reviews(self.key).get(stage, {})
-        options = {"事前评级": ("", *tuple("ABCDEFG")), "事后评级": ("", *tuple("ABCDEFG"))}
+        options = {
+            "事前评级": ("", *tuple("ABCDEFG")),
+            "事后评级": ("", *tuple("ABCDEFG")),
+            "执行评分": SCORE,
+            "目标开仓价格": POSITIVE,
+            "预设止损": POSITIVE,
+            "预设止盈": POSITIVE,
+            "计划仓位": POSITIVE,
+            "计划盈亏比": POSITIVE,
+            "MAE": DecimalField(),
+            "MFE": DecimalField(),
+        }
         for kind, field in (("策略", "策略名称"), ("Checklist", "Checklist")):
             values = [
                 row["name"] for row in self.store.list("definitions") if row["kind"] == kind and row["active"]
@@ -293,6 +319,7 @@ class TradeDialog(QDialog):
                     "target",
                     f"目标（实际 {show(actual)}，{outcome}）",
                     value.get("target", config.get("target")),
+                    DecimalField(),
                 ),
                 ("applicable", "适用", value.get("applicable", True), "bool"),
                 (
@@ -314,6 +341,8 @@ class TradeDialog(QDialog):
                 "布尔": "bool",
                 "评级": tuple("ABCDEFG"),
                 "长文本": "long",
+                "数值": DecimalField(),
+                "百分比": DecimalField(),
             }
             form(
                 self,
