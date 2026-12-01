@@ -1,8 +1,11 @@
+from datetime import date
 from pathlib import Path
+from zipfile import ZipFile
 import json
 import traceback
 
 from PySide6.QtCore import QTimer
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QApplication,
     QDialogButtonBox,
@@ -70,6 +73,18 @@ def first(window):
         delayed(lambda: fill({"timestamp": "2026-04-22T10:00:00+08:00", "price": "112"}))
         click(dialog, "新增成交")
         assert dialog.executions.rowCount() == 2
+        dialog.tabs.setCurrentIndex(5)
+        image = QImage(30, 24, QImage.Format.Format_RGB32)
+        image.fill(0xFF4477CC)
+        from PySide6.QtCore import QBuffer, QIODevice
+        from io import BytesIO
+
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        dialog.ext.add_image(dialog.key, 1, BytesIO(bytes(buffer.data())))
+        dialog.refresh()
+        assert dialog.images.rowCount() == 1
         dialog.accept()
 
     def new_trade():
@@ -101,6 +116,9 @@ def first(window):
 
 
 def second(window):
+    from trading_terminal.calendars import describe_session
+
+    assert describe_session(date(2025, 7, 3), "XNYS", {}) == "提前收盘"
     assert window.account_record()["name"] == "EXE test"
     record = window.store.trades(window.account())[0]
     assert json.loads(record["result"])["net"] == "12"
@@ -128,6 +146,8 @@ def second(window):
         book = load_workbook(path, read_only=True)
         assert len(book.worksheets) == 6 and book.worksheets[-1]["H2"].value == 12
         book.close()
+        with ZipFile(path) as workbook:
+            assert any(name.startswith("xl/media/") for name in workbook.namelist())
         box.accept()
         (ROOT / "second.json").write_text(
             json.dumps(
