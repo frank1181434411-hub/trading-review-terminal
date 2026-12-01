@@ -2,13 +2,14 @@ import json
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtWidgets import QFileDialog, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QProgressDialog, QVBoxLayout, QWidget
 
-from ..ai import save, summarize
+from ..ai import prepare, save
 from ..excel import export_xlsx
 from ..market import cache_bars, indexed
 from ..providers import REQUIRED, import_executions, read_file
-from .common import Grid, button, confirm, form, guarded, message, ribbon
+from .common import Grid, alert, button, confirm, form, guarded, message, ribbon
+from .network import NetworkRequest
 
 
 class Interchange(QWidget):
@@ -22,6 +23,7 @@ class Interchange(QWidget):
                 button("预览并导入 CSV / XLSX", self.import_file),
                 button("导出至 Excel", self.export),
                 button("导出当前看板筛选", lambda: self.export(True)),
+                button("导出图片链接版", lambda: self.export(image_mode="link")),
             )
         )
         layout.addLayout(
@@ -131,18 +133,25 @@ class Interchange(QWidget):
         if form(
             self,
             "登记真实历史 K 线（CSV/XLSX 表头 timestamp, open, high, low, close）",
-            [("symbol", "品种", ""), ("source", "真实来源", ""), ("resolution", "周期", "1m", ("1m", "1D"))],
+            [
+                ("symbol", "品种", ""),
+                ("source", "真实来源", ""),
+                ("resolution", "周期", "1m", ("1m", "1D")),
+                ("price_basis", "价格口径", "raw", [("原始价格", "raw"), ("前复权（日线分析）", "qfq")]),
+            ],
             params.update,
         ):
             self.host.background(
                 "验证并缓存行情",
-                lambda: cache_bars(self.host.store, path, **params),
+                lambda task: cache_bars(self.host.store, path, task=task, **params),
                 lambda result: message(
                     self,
                     "行情已缓存",
                     f"{result[0]} 条。超预期时间间隔 {result[1]} 处，"
                     "可能包含正常休市。回放仍待 MT 真实环境验证。",
                 ),
+                cancellable=True,
+                with_task=True,
             )
 
     def market_index(self):
@@ -238,7 +247,7 @@ class Interchange(QWidget):
 
         return out if form(self, title, fields, save_scope) else None
 
-    def export(self, current=False):
+    def export(self, current=False, image_mode="auto"):
         if current:
             accounts, start, end, currency, filters = self.host.dashboard.selected_scope()
         else:
@@ -264,9 +273,15 @@ class Interchange(QWidget):
             reporting = self.host.reporting
             self.host.background(
                 "导出 Excel",
-                lambda: export_xlsx(path, reporting, accounts, start, end, currency, filters),
-                lambda count: message(self, "导出完成", f"{path}\n已关闭交易 {count} 笔"),
+                lambda task: export_xlsx(
+                    path, reporting, accounts, start, end, currency, filters, task=task, image_mode=image_mode
+                ),
+                lambda count: message(
+                    self, "导出完成", f"{path}\n已关闭交易 {count} 笔。超过 100 张截图时使用原图链接。"
+                ),
                 modal=True,
+                cancellable=True,
+                with_task=True,
             )
 
     def ai(self):
@@ -317,4 +332,26 @@ class Interchange(QWidget):
                 self.refresh()
                 message(self, "AI 分析", result)
 
-            self.host.background("AI 请求", lambda: summarize(config, payload), done, cancellable=True)
+            def send(request):
+                dialog = QProgressDialog("正在等待 AI 服务响应", "取消", 0, 0, self)
+                dialog.setWindowTitle("AI 请求")
+                dialog.setMinimumDuration(0)
+                job = NetworkRequest(dialog, request, config["timeout"])
+
+                def complete(result):
+                    dialog.hide()
+                    dialog.deleteLater()
+                    done(result)
+
+                def fail(detail):
+                    dialog.hide()
+                    dialog.deleteLater()
+                    alert(self, "AI 请求失败", detail, QMessageBox.Icon.Warning)
+
+                dialog.canceled.connect(job.cancel)
+                dialog.canceled.connect(dialog.deleteLater)
+                job.completed.connect(complete)
+                job.failed.connect(fail)
+                dialog.show()
+
+            self.host.background("准备 AI 请求", lambda: prepare(config, payload), send, cancellable=True)

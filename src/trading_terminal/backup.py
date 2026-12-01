@@ -46,7 +46,7 @@ def restore(database, path):
     return recovery
 
 
-def automatic(database, directory, keep=14, interval=86400):
+def automatic(database, directory, keep=7, interval=86400):
     directory = Path(directory)
     files = sorted(directory.glob("terminal-*.sqlite3"), reverse=True)
     age = datetime.now(timezone.utc).timestamp() - files[0].stat().st_mtime if files else interval

@@ -12,3 +12,4 @@ ruff==0.14.10
 pyinstaller==6.17.0
 keyring==25.7.0
 exchange-calendars==4.13.4
+duckdb==1.5.6

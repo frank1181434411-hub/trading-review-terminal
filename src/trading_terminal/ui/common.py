@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 
 from ..numeric import DecimalField, FieldError, format_number
+from ..tasks import Cancelled, Task
 
 
 class SelectionBox(QComboBox):
@@ -303,16 +304,24 @@ def form(parent, title, fields, action):
 class WorkerSignals(QObject):
     done = Signal(object)
     failed = Signal(str)
+    progress = Signal(int, int, str)
+    cancelled = Signal()
 
 
 class Worker(QRunnable):
-    def __init__(self, action):
+    def __init__(self, action, with_task=False):
         super().__init__()
         self.action = action
+        self.with_task = with_task
         self.signals = WorkerSignals()
+        self.task = Task(self.signals.progress.emit)
 
     def run(self):
         try:
-            self.signals.done.emit(self.action())
+            self.task.check()
+            result = self.action(self.task) if self.with_task else self.action()
+            self.signals.done.emit(result)
+        except Cancelled:
+            self.signals.cancelled.emit()
         except Exception as exc:
             self.signals.failed.emit(str(exc))

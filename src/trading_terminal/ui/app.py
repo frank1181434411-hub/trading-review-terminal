@@ -27,7 +27,7 @@ from ..periods import Reporting
 from ..plugins import Plugins
 from ..store import Store
 from .analytics import Analytics
-from .common import SelectionBox, Worker, button
+from .common import SelectionBox, Worker, alert, button
 from .interchange import Interchange
 from .journal import Journal
 from .settings import Funds, Mods, Settings
@@ -124,7 +124,7 @@ class Window(QMainWindow):
         self.backup_timer = QTimer(self, interval=3600000)
         self.backup_timer.timeout.connect(self.schedule_backup)
         self.backup_timer.start()
-        QTimer.singleShot(1000, self.schedule_backup)
+        QTimer.singleShot(0, lambda: self.schedule_backup(startup=True))
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.nav.setCurrentRow(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.nav.setCurrentRow(1))
         self.store.emit("application_started")
@@ -216,50 +216,73 @@ class Window(QMainWindow):
             return "#6d829c"
         return "#e2797f" if (value > 0) == self.red_up else "#3aac91"
 
-    def schedule_backup(self):
+    def schedule_backup(self, startup=False):
         if not self.workers:
             self.background(
                 "自动备份",
-                lambda: automatic(self.store.db, self.directory("backups")),
+                lambda: automatic(
+                    self.store.db, self.directory("backups") / "automatic", interval=0 if startup else 86400
+                ),
                 lambda _: None,
                 quiet=True,
             )
 
-    def background(self, label, action, callback, *, cancellable=False, modal=False, quiet=False):
+    def background(
+        self, label, action, callback, *, cancellable=False, modal=False, quiet=False, with_task=False
+    ):
         progress = None
+        worker = Worker(action, with_task=with_task)
         if not quiet:
             self.statusBar().showMessage(label + "…")
         if modal or cancellable:
-            progress = QProgressDialog(label + "…", "取消结果" if cancellable else "", 0, 0, self)
+            progress = QProgressDialog(label + "…", "取消" if cancellable else "", 0, 0, self)
             if not cancellable:
                 progress.setCancelButton(None)
             progress.setWindowModality(
                 Qt.WindowModality.ApplicationModal if modal else Qt.WindowModality.NonModal
             )
+            progress.setAutoClose(False)
+            progress.setAutoReset(False)
+            if cancellable:
+                progress.canceled.connect(worker.task.cancel)
             progress.show()
-        worker = Worker(action)
         self.workers[worker] = progress
 
-        def finish(result, error=False):
+        def set_progress(current, total, detail):
+            if progress and not worker.task.cancelled:
+                progress.setRange(0, total)
+                progress.setLabelText(detail)
+                if total:
+                    progress.setValue(current)
+            elif not quiet and not worker.task.cancelled:
+                self.statusBar().showMessage(detail)
+
+        def finish(result, error=False, cancelled=False):
             dialog = self.workers.pop(worker, None)
-            canceled = bool(dialog and dialog.wasCanceled())
+            canceled = cancelled or worker.task.cancelled
             if dialog:
-                dialog.close()
+                dialog.hide()
+                dialog.deleteLater()
             if not quiet:
                 self.statusBar().clearMessage()
             if canceled:
+                self.statusBar().showMessage("作业已取消", 3500)
                 return
             if error:
                 if quiet:
                     logging.error("%s %s", label, result)
                 else:
-                    QMessageBox.warning(self, label, result)
+                    alert(self, label, result, QMessageBox.Icon.Warning)
             else:
                 callback(result)
 
-        worker.signals.done.connect(finish)
-        worker.signals.failed.connect(lambda error: finish(error, True))
+        queued = Qt.ConnectionType.QueuedConnection
+        worker.signals.done.connect(finish, queued)
+        worker.signals.failed.connect(lambda error: finish(error, True), queued)
+        worker.signals.cancelled.connect(lambda: finish(None, cancelled=True), queued)
+        worker.signals.progress.connect(set_progress, queued)
         QThreadPool.globalInstance().start(worker)
+        return worker.task
 
     def closeEvent(self, event):
         if any(dialog is not None for dialog in self.workers.values()):

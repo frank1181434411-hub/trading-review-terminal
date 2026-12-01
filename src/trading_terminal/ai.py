@@ -14,7 +14,7 @@ class DirectEndpoint(HTTPRedirectHandler):
         raise ValueError("AI 服务返回重定向，请直接配置最终 HTTPS 地址")
 
 
-def summarize(config, payload):
+def prepare(config, payload):
     base = config["base"].rstrip("/")
     parts = urlsplit(base)
     if (
@@ -38,14 +38,27 @@ def summarize(config, payload):
             {"role": "user", "content": config["prompt"] + "\n" + packed(payload)},
         ],
     }
-    request = Request(
+    return Request(
         base + "/chat/completions",
         data=json.dumps(body).encode("utf-8"),
         headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
     )
+
+
+def decode(data):
+    try:
+        result = json.loads(data)["choices"][0]["message"]["content"]
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        raise ValueError("AI 服务没有返回可用的文本") from exc
+    if not isinstance(result, str):
+        raise ValueError("AI 服务没有返回文本")
+    return result
+
+
+def summarize(config, payload):
+    request = prepare(config, payload)
     with build_opener(DirectEndpoint()).open(request, timeout=float(config["timeout"])) as reply:
-        data = json.loads(reply.read())
-    return data["choices"][0]["message"]["content"]
+        return decode(reply.read())
 
 
 def save(store, account, scope, text):

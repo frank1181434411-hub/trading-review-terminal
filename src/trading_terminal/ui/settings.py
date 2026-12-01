@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QFileDialog, QLabel, QTabWidget, QVBoxLayout, QWid
 
 from ..ai import SERVICE
 from ..backup import backup, check, migrate_database, restore
+from ..bundle_backup import create_bundle, restore_bundle
 from ..extensions import DEFINITION_TYPES, FIELD_TYPES, Extensions
 from ..finance import number
 from ..store import rows, utc
@@ -99,6 +100,12 @@ class Settings(QWidget):
                 button("从备份恢复", self.restore),
                 button("完整性检查", self.integrity),
                 button("迁移数据库", self.migrate),
+            )
+        )
+        tab.addLayout(
+            ribbon(
+                button("打包备份数据库与截图", self.backup_zip),
+                button("从 ZIP 恢复数据库与截图", self.restore_zip),
             )
         )
         tab.addWidget(QLabel("AI 凭据使用 Windows 凭据管理器。"))
@@ -362,6 +369,40 @@ class Settings(QWidget):
         self.host.background(
             "恢复数据库", lambda: restore(self.store.db, path), self.restore_done, modal=True
         )
+
+    def backup_zip(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存整包备份",
+            str(self.host.directory("backups") / f"交易复盘备份-{date.today()}.zip"),
+            "ZIP 压缩包 (*.zip)",
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if path:
+            self.host.background(
+                "打包备份",
+                lambda task: create_bundle(self.store, path, task),
+                lambda result: message(self, "整包备份完成", result),
+                cancellable=True,
+                modal=True,
+                with_task=True,
+            )
+
+    def restore_zip(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择整包备份", str(self.host.directory("backups")), "ZIP 压缩包 (*.zip)"
+        )
+        if path and confirm(
+            self, "恢复整包备份", "用 ZIP 中的数据库和截图恢复工作区？原数据库会保留恢复前快照。"
+        ):
+            self.host.background(
+                "恢复整包备份",
+                lambda task: restore_bundle(self.store, path, task),
+                self.restore_done,
+                cancellable=True,
+                modal=True,
+                with_task=True,
+            )
 
     def restore_done(self, recovery):
         self.host.reload_accounts()

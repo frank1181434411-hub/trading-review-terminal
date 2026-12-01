@@ -1,6 +1,7 @@
 import json
 from collections import defaultdict
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -8,11 +9,13 @@ from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from openpyxl.drawing.image import Image
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
+from PIL import Image as Raster
 
 from .extensions import Extensions
 from .finance import execution_slippage
 from .periods import bounds
 from .review_fields import STAGES
+from .tasks import Task
 
 
 def append(sheet, values):
@@ -26,7 +29,22 @@ def append(sheet, values):
     return index
 
 
-def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, filters=None):
+def export_xlsx(
+    path,
+    reporting,
+    accounts,
+    start=None,
+    end=None,
+    currency=None,
+    filters=None,
+    *,
+    task=None,
+    image_mode="auto",
+):
+    if image_mode not in {"auto", "link"}:
+        raise ValueError("图片导出方式无效")
+    task = task or Task()
+    task.report(0, 0, "正在计算交易报表")
     path = Path(path)
     records = reporting.campaign_rows(accounts, start, end, currency, filters)
     totals = reporting.report(records)
@@ -38,6 +56,7 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
     for item in totals.items():
         append(overview, item)
     for index, row in enumerate(records, 2):
+        task.check()
         running += row["net"]
         overview.cell(index, 3, row["date"])
         overview.cell(index, 4, float(running))
@@ -143,6 +162,7 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
             offset = 0
             while page := reporting.store.trades(account, status="open", offset=offset, limit=500):
                 for trade in page:
+                    task.check()
                     result = json.loads(trade["result"])
                     fields = dict.fromkeys(stage_fields)
                     for stage in reporting.store.reviews(trade["id"]).values():
@@ -158,10 +178,18 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
                         }
                     )
                 offset += len(page)
+    images = {}
     for trade in raw_records:
+        task.check()
+        images[trade["id"]] = ext.images(trade["id"])
+    embed = image_mode == "auto" and sum(map(len, images.values())) <= 100
+    screenshot_dir = ext.screenshot_dir()
+    for index, trade in enumerate(raw_records, 1):
+        if index == 1 or index % 50 == 0:
+            task.report(index, len(raw_records), f"正在写入交易明细 {index:,}/{len(raw_records):,}")
         record, legs = reporting.store.details(trade["id"])
         base = [trade[k] for k in ("account", "id", "code", "direction", "date", "currency")]
-        image_row = append(
+        append(
             sheet,
             [
                 "主交易",
@@ -173,17 +201,25 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
                 *[trade.get(name) for name in stage_fields],
             ],
         )
-        for image in ext.images(record["id"]):
-            src = ext.screenshot_dir() / image["filename"]
+        for image in images[record["id"]]:
+            task.check()
+            src = (screenshot_dir / image["filename"]).resolve()
+            image_row = append(sheet, ["截图", *base, None, None, image["stage"], *[None] * 14, str(src)])
             if not src.is_file():
                 continue
-            thumbnail = Image(src)
-            factor = min(1, 170 / thumbnail.width, 91 / thumbnail.height)
-            thumbnail.width = int(thumbnail.width * factor)
-            thumbnail.height = int(thumbnail.height * factor)
-            sheet.add_image(thumbnail, f"Y{image_row}")
-            sheet.row_dimensions[image_row].height = 70
-            image_row = append(sheet, ["截图", *base, None, None, image["stage"]])
+            cell = sheet[f"Y{image_row}"]
+            cell.hyperlink = src.as_uri()
+            cell.style = "Hyperlink"
+            if embed:
+                with Raster.open(src) as original:
+                    reduced = original.convert("RGB")
+                    reduced.thumbnail((260, 150), Raster.Resampling.LANCZOS)
+                    content = BytesIO()
+                    reduced.save(content, format="JPEG", quality=79, optimize=True)
+                    content.seek(0)
+                thumbnail = Image(content)
+                sheet.add_image(thumbnail, f"Z{image_row}")
+                sheet.row_dimensions[image_row].height = thumbnail.height * 0.75
         for leg in legs:
             leg = {**leg, "slippage": execution_slippage(leg, record["direction"], record["factor"])}
             append(
@@ -222,12 +258,14 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
             cell.font = Font(color="FFFFFF", bold=True)
             cell.fill = PatternFill("solid", fgColor="21465B")
             current.column_dimensions[get_column_letter(cell.column)].width = 24
+    task.report(0, 0, "正在压缩 Excel 文件")
     path.parent.mkdir(parents=True, exist_ok=True)
     created = False
     try:
         with path.open("xb") as output:
             created = True
             book.save(output)
+        task.check()
     except BaseException:
         if created:
             path.unlink(missing_ok=True)

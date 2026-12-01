@@ -1,14 +1,19 @@
 import csv
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+import duckdb
 from openpyxl import load_workbook
 
 from .finance import number
-from .store import rows, utc
+from .store import get, rows, utc
+from .tasks import Task
 
 COLUMNS = ("timestamp", "open", "high", "low", "close")
+VIEW_LIMIT = 5000
+RESOLUTION = {"30s": 30, "1m": 60, "1D": 86400}
 
 
 def input_rows(path):
@@ -27,50 +32,135 @@ def input_rows(path):
         raise ValueError("行情文件必须为 CSV 或 XLSX")
 
 
-def cache_bars(store, path, symbol, source, resolution):
-    path = Path(path)
-    if not symbol.strip() or not source.strip() or resolution not in {"1m", "1D"}:
-        raise ValueError("请填写品种、真实数据来源及文件 K 线周期")
+def cache_bars(store, path, symbol, source, resolution, *, price_basis="raw", task=None):
+    if resolution not in {"1m", "1D"}:
+        raise ValueError("本地 K 线文件只接受真实 1 分钟或日线。30 秒须由真实 Tick 聚合。")
+    return cache_rows(store, input_rows(Path(path)), symbol, source, resolution, price_basis, task)
+
+
+def cache_rows(
+    store, source_rows, symbol, source, resolution, price_basis="raw", task=None, *, verified=False
+):
+    task = task or Task()
+    if not symbol.strip() or not source.strip() or resolution not in RESOLUTION:
+        raise ValueError("请填写品种、真实数据来源及 K 线周期")
+    if price_basis not in {"raw", "qfq"} or price_basis == "qfq" and resolution != "1D":
+        raise ValueError("前复权仅用于日线分析")
+    interval = timedelta(seconds=RESOLUTION[resolution])
     count = gaps = 0
     previous = first = None
-    interval = timedelta(minutes=1) if resolution == "1m" else timedelta(days=1)
-    folder = Path(store.setting("market_data", str(store.root / "market_data")))
-    folder.mkdir(parents=True, exist_ok=True)
-    output = folder / f"bars-{uuid4().hex}.csv"
-    try:
-        with output.open("x", encoding="utf-8", newline="") as cached:
-            writer = csv.writer(cached)
-            writer.writerow(COLUMNS)
-            for index, row in enumerate(input_rows(path), 2):
-                try:
-                    timestamp = utc(row["timestamp"])
-                    moment = datetime.fromisoformat(timestamp)
-                    open_, high, low, close = (number(row[key]) for key in COLUMNS[1:])
-                    if not (low <= min(open_, close) <= max(open_, close) <= high):
-                        raise ValueError("OHLC 上下界无效")
-                    if previous is not None and moment <= previous:
-                        raise ValueError("时间必须严格递增且无重复")
-                    if resolution == "1m" and (moment.second or moment.microsecond):
-                        raise ValueError("分钟线时间应对齐到整分钟")
-                except (KeyError, ValueError) as exc:
-                    raise ValueError(f"行情第 {index} 行 {exc}") from exc
-                if previous is not None and moment - previous > interval:
-                    gaps += 1
-                first = first or timestamp
-                previous = moment
-                writer.writerow((timestamp, open_, high, low, close))
-                count += 1
-        if not count:
-            raise ValueError("文件没有行情数据")
-        with store.db.write() as conn:
-            conn.execute(
-                "INSERT INTO market_index VALUES(NULL,?,?,?,?,?,?)",
-                (source, symbol.upper(), resolution, first, utc(previous), str(output)),
-            )
-    except BaseException:
-        output.unlink(missing_ok=True)
-        raise
+    root = Path(store.setting("market_data", str(store.root / "market_data")))
+    root.mkdir(parents=True, exist_ok=True)
+    folder = root / f"bars-{uuid4().hex}"
+    folder.mkdir()
+    shards = []
+    with TemporaryDirectory(prefix="parquet-", dir=root) as scratch:
+        temp = Path(scratch) / "data.csv"
+        batch = []
+
+        def flush(conn):
+            with temp.open("w", encoding="utf-8", newline="") as file:
+                csv.writer(file).writerows(batch)
+            path = folder / f"{len(shards):07d}.parquet"
+            conn.read_csv(
+                str(temp), header=False, columns={column: "VARCHAR" for column in COLUMNS}
+            ).write_parquet(str(path))
+            shards.append((batch[0][0], batch[-1][0], str(path), len(batch)))
+            batch.clear()
+
+        try:
+            with duckdb.connect(config={"threads": 2}) as conn:
+                for index, row in enumerate(source_rows, 2):
+                    task.check()
+                    try:
+                        stamp = utc(row["timestamp"])
+                        moment = datetime.fromisoformat(stamp)
+                        open_, high, low, close = (number(row[key]) for key in COLUMNS[1:])
+                        if not (low <= min(open_, close) <= max(open_, close) <= high):
+                            raise ValueError("OHLC 上下界无效")
+                        if previous is not None and moment <= previous:
+                            raise ValueError("时间必须严格递增且无重复")
+                        if resolution != "1D" and (
+                            moment.second % RESOLUTION[resolution] or moment.microsecond
+                        ):
+                            raise ValueError("K 线时间未对齐到周期边界")
+                    except (KeyError, ValueError) as exc:
+                        raise ValueError(f"行情第 {index} 行 {exc}") from exc
+                    if previous is not None and moment - previous > interval:
+                        gaps += 1
+                    first = first or stamp
+                    previous = moment
+                    batch.append((stamp, open_, high, low, close))
+                    count += 1
+                    if len(batch) == VIEW_LIMIT:
+                        flush(conn)
+                        task.report(count, 0, f"已写入 {count:,} 根 K 线")
+                if batch:
+                    flush(conn)
+            if not count:
+                raise ValueError("文件没有行情数据")
+            task.check()
+            with store.db.write() as conn:
+                key = conn.execute(
+                    """INSERT INTO market_index(source,symbol,resolution,first,last,path,price_basis,feed_verified)
+                    VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        source,
+                        symbol.upper(),
+                        resolution,
+                        first,
+                        utc(previous),
+                        str(folder),
+                        price_basis,
+                        int(verified),
+                    ),
+                ).lastrowid
+                conn.executemany(
+                    "INSERT INTO market_shards VALUES(?,?,?,?,?)", [(key, *shard) for shard in shards]
+                )
+        except BaseException:
+            for path in folder.glob("*.parquet"):
+                path.unlink()
+            folder.rmdir()
+            raise
     return count, gaps
+
+
+def viewport(store, market_id, end, *, start=None, limit=VIEW_LIMIT, executable=False):
+    limit = min(max(1, limit), VIEW_LIMIT)
+    end = utc(end)
+    start = utc(start) if start else ""
+    with store.db.read() as conn:
+        dataset = get(conn, "SELECT * FROM market_index WHERE id=?", (market_id,))
+        if executable and dataset["price_basis"] != "raw":
+            raise ValueError("前复权价格仅供图表分析，禁止用于成交撮合")
+        eligible = conn.execute(
+            """SELECT path,bar_count FROM market_shards WHERE market_id=? AND first<=? AND last>=?
+                         ORDER BY first DESC""",
+            (market_id, end, start),
+        )
+        shards = []
+        possible = 0
+        for path, count in eligible:
+            shards.append(path)
+            if len(shards) > 1:
+                possible += count
+            if possible >= limit:
+                break
+    if not shards:
+        if Path(dataset["path"]).suffix != ".csv":
+            return []
+        from collections import deque
+
+        data = (row for row in input_rows(Path(dataset["path"])) if start <= row["timestamp"] <= end)
+        return list(deque(data, maxlen=limit))
+    with duckdb.connect(config={"threads": 2}) as conn:
+        data = conn.execute(
+            """SELECT * FROM read_parquet(?) WHERE timestamp>=? AND timestamp<=?
+                   ORDER BY timestamp DESC LIMIT ?""",
+            (shards, start, end, limit),
+        ).fetchall()
+    return [dict(zip(COLUMNS, row)) for row in reversed(data)]
 
 
 def indexed(store):
