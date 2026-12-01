@@ -15,6 +15,7 @@ class FieldError(ValueError):
 
 def number(value):
     raw = str(value).strip().translate(TRANSLATION)
+    raw = raw.replace("\u00a0", ",").replace("\u202f", ",").replace("\u2009", ",")
     if "," in raw:
         if not GROUPED.fullmatch(raw):
             raise ValueError("千分位格式无效，请输入例如 1,234.56")
@@ -44,7 +45,7 @@ class DecimalField:
     strict_minimum: bool = False
 
     def parse(self, text):
-        if not text:
+        if text is None or str(text).strip() == "":
             if self.required:
                 raise ValueError("不能为空")
             return ""

@@ -7,6 +7,8 @@ from PIL import Image
 
 from .finance import number, validate_rule
 from .store import get, packed, rows
+from .presets import tag_presets
+from .numeric import FieldError
 
 FIELD_TYPES = ("文本", "长文本", "数值", "百分比", "日期", "时间", "单选", "多选", "布尔", "评级", "图片关联")
 DEFINITION_TYPES = ("字段", "正确标签", "错误标签", "数值检定", "策略", "Checklist", "评级标准")
@@ -17,13 +19,30 @@ class Extensions:
         self.store = store
         self.db = store.db
 
+    def seed_tags(self):
+        with self.db.write() as conn:
+            cursor = conn.executemany(
+                """INSERT INTO definitions(kind,name,active,config)
+                     VALUES(?,?,1,?) ON CONFLICT(kind,name) DO NOTHING""",
+                ((kind, name, packed(info)) for kind, name, info in tag_presets()),
+            )
+            return cursor.rowcount
+
     def define(self, kind, name, info, active=True, key=None):
-        if kind not in DEFINITION_TYPES or not name.strip() or not isinstance(info, dict):
-            raise ValueError("定义类别、名称或配置无效")
+        if kind not in DEFINITION_TYPES:
+            raise FieldError("kind", "定义类别无效")
+        name = name.strip()
+        if not name:
+            raise FieldError("name", "名称不能为空")
+        if not isinstance(info, dict):
+            raise FieldError("settings", "配置必须是 JSON 对象")
         if kind == "字段" and (info.get("type") not in FIELD_TYPES or info.get("stage") not in range(1, 5)):
-            raise ValueError("字段类型或复盘阶段无效")
+            raise FieldError("settings", "字段类型或复盘阶段无效")
         if kind == "数值检定":
-            validate_rule(0, 0, info.get("operator", "接近"), info.get("tolerance", 0))
+            try:
+                validate_rule(0, 0, info.get("operator", "接近"), info.get("tolerance", 0))
+            except (ValueError, KeyError, TypeError) as exc:
+                raise FieldError("settings", "请填写有效的检定运算符及非负容差") from exc
             if info.get("field", "first_entry") not in {
                 "entry",
                 "first_entry",
@@ -34,8 +53,12 @@ class Extensions:
                 "risk",
                 "opened_qty",
             }:
-                raise ValueError("实际比对字段无效")
+                raise FieldError("settings", "实际比对字段无效")
         with self.db.write() as conn:
+            if conn.execute(
+                "SELECT 1 FROM definitions WHERE kind=? AND name=? AND id IS NOT ?", (kind, name, key)
+            ).fetchone():
+                raise FieldError("name", "同类定义已存在")
             if key is None:
                 return conn.execute(
                     "INSERT INTO definitions VALUES(NULL,?,?,?,?)", (kind, name, int(active), packed(info))

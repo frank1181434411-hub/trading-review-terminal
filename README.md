@@ -1,5 +1,7 @@
 # 全市场交易复盘与策略回测终端
 
+第一阶段的账户向导、品种模板、标签字典及控件接口见 [基础设置开发说明](docs/SETTINGS_STAGE1.md)。
+
 Windows 桌面软件。首先打开系统设置建立账户和品种，然后在交易记录建立主交易，添加开仓、加仓、减仓与平仓成交。复盘、Excel 导出、统计和 MOD 可离线使用。
 
 - 双击 `dist/v1.1.0/TradingReviewTerminal/TradingReviewTerminal.exe`。请保留程序目录中的 `_internal`。

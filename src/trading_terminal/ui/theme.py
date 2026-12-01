@@ -32,7 +32,24 @@ def styles(light):
     }}
     QPushButton:hover {{ background: {hover}; }}
     QPushButton:pressed {{ background: {active}; }}
-    QComboBox QAbstractItemView, QMenu {{ background: {panel}; selection-background-color: {active}; }}
+    QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; width: 25px; border: 0; }}
+    QComboBox QLineEdit, QAbstractSpinBox QLineEdit {{ border: 0; background: transparent; padding: 0; }}
+    QComboBox QAbstractItemView, QCompleter QAbstractItemView, QMenu {{
+        background: {panel}; color: {fg}; border: 1px solid {line};
+        selection-background-color: {active}; selection-color: {fg}; outline: 0;
+    }}
+    QAbstractSpinBox {{ background: {panel}; border: 1px solid {line}; border-radius: 5px; padding: 6px 9px; }}
+    QScrollArea#editableForm {{ border: 0; }}
+    QToolButton#formSection {{
+        background: {panel}; color: {fg}; border: 1px solid {line}; border-radius: 5px;
+        padding: 6px 9px; font-weight: bold;
+    }}
+    QScrollBar:vertical {{ width: 12px; background: {base}; margin: 0; border: 0; }}
+    QScrollBar:horizontal {{ height: 12px; background: {base}; margin: 0; border: 0; }}
+    QScrollBar::handle {{ background: {subdued}; border-radius: 5px; min-height: 24px; min-width: 24px; }}
+    QScrollBar::handle:hover {{ background: {active}; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; border: 0; }}
+    QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
     QTableView, QTreeView, QListWidget {{
         background: {panel}; gridline-color: {line}; alternate-background-color: {base};
         selection-background-color: {active}; selection-color: {fg}; border: 1px solid {line};

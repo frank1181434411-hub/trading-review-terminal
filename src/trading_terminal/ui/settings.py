@@ -14,40 +14,12 @@ from ..finance import number
 from ..store import rows, utc
 from ..numeric import (
     MONEY,
-    POSITIVE,
     REQUIRED_MONEY,
-    REQUIRED_NONNEGATIVE,
     REQUIRED_POSITIVE,
-    RISK,
     FieldError,
 )
 from .common import Form, Grid, button, confirm, form, guarded, message, ribbon
-
-MARKETS = ("黄金及贵金属", "外汇", "股票", "股指", "商品期货", "股指期货", "自定义")
-SPECS = (
-    ("exchange", "交易所"),
-    ("quote", "报价币"),
-    ("size", "每手数量"),
-    ("tick", "最小 Tick"),
-    ("point", "每点价值（备注）"),
-    ("price_point", "每 Point 对应价格差"),
-    ("min_qty", "最小交易数量"),
-    ("step", "数量步长"),
-    ("fee", "手续费规则"),
-    ("commission", "佣金规则"),
-    ("stamp", "印花税规则"),
-    ("spread", "默认点差"),
-    ("slippage", "默认滑点"),
-    ("zone", "交易时区"),
-    ("calendar", "交易日历（例如 XSHG、XNYS）"),
-    ("night_start", "夜盘开始（HH:MM）"),
-    ("night_end", "夜盘跨日结束（HH:MM，默认 03:00）"),
-    ("fee_per_execution", "品种每笔手续费"),
-    ("commission_per_unit", "每交易单位佣金"),
-    ("tax_on_close", "平仓税率（如 0.001）"),
-    ("close_today_fee", "每单位平今手续费"),
-    ("close_prior_fee", "每单位平昨手续费"),
-)
+from .settings_forms import BASE_KEYS, INSTRUMENT_SPECS, account_form, instrument_form
 
 
 class Settings(QWidget):
@@ -78,7 +50,12 @@ class Settings(QWidget):
                 )
             )
             if table == "definitions":
-                tab.addWidget(button("导入 MOD 中的字段与标签定义", self.mod_definitions))
+                tab.addLayout(
+                    ribbon(
+                        button("添加内置预设标签", self.seed_tags),
+                        button("导入 MOD 中的字段与标签定义", self.mod_definitions),
+                    )
+                )
             tab.addWidget(grid)
             tabs.addTab(page, title)
         page = QWidget()
@@ -127,23 +104,7 @@ class Settings(QWidget):
 
     def account(self, key):
         row = self.selected("accounts", key)
-        fields = [
-            ("name", "账户名称", ""),
-            ("kind", "账户类型", "模拟", ("实盘", "模拟", "回测")),
-            ("initial", "初始资金", "0", REQUIRED_NONNEGATIVE),
-            ("currency", "基础结算货币", "CNY"),
-            ("zone", "统计时区（IANA）", "Asia/Shanghai"),
-            ("platform", "交易平台", ""),
-            ("fee", "默认手续费", "0", MONEY),
-            ("risk", "默认风险金额", "0", RISK),
-            ("notes", "备注", "", "long"),
-        ]
-        saved = []
-        dialog = Form(
-            self,
-            "账户设置",
-            [(k, label, row.get(k, default), *types) for k, label, default, *types in fields],
-        )
+        dialog = account_form(self, row, self.store.account_profile(key))
         if key:
             with self.store.db.read() as conn:
                 locked = conn.execute(
@@ -151,28 +112,10 @@ class Settings(QWidget):
                     (key, key),
                 ).fetchone()
             if locked:
-                dialog.fields["currency"].setReadOnly(True)
-        hints = QLabel()
-        hints.setWordWrap(True)
-        dialog.layout().insertWidget(0, hints)
-        defaults = {
-            "CNY": ("Asia/Shanghai", "券商或期货交易平台", "境内股票及期货"),
-            "USD": ("America/New_York", "MT5 或美股券商", "美元计价外汇、美股"),
-            "HKD": ("Asia/Hong_Kong", "港股券商", "港股"),
-            "EUR": ("Europe/Paris", "MT5 或欧股券商", "欧元计价资产"),
-            "JPY": ("Asia/Tokyo", "日股券商", "日元计价资产"),
-        }
-
-        def recommend():
-            code = dialog.fields["currency"].text().upper()
-            zone, platform, assets = defaults.get(code, ("Asia/Shanghai", "自选平台", "自选品种"))
-            if not key and not dialog.fields["zone"].isModified():
-                dialog.fields["zone"].setText(zone)
-            dialog.fields["platform"].setPlaceholderText(platform)
-            hints.setText(f"建议时区 {zone} · 平台 {platform} · 品种 {assets} · 初次记账可选择模拟账户。")
-
-        dialog.fields["currency"].textEdited.connect(lambda _: recommend())
-        recommend()
+                currency = dialog.fields["currency"]
+                currency.setEnabled(False)
+                currency.setToolTip("已有交易或流水，结算货币已锁定")
+        saved = []
 
         def save(data):
             if row and (number(data["initial"]) != number(row["initial"]) or data["zone"] != row["zone"]):
@@ -185,7 +128,8 @@ class Settings(QWidget):
                         "initial" if number(data["initial"]) != number(row["initial"]) else "zone",
                         "已取消变更",
                     )
-            saved.append(self.store.account(**data, key=key))
+            profile = {name: data.pop(name) for name in ("template", "broker", "market", "exchange")}
+            saved.append(self.store.account(**data, key=key, profile=profile))
 
         dialog.action = save
         if dialog.exec():
@@ -193,46 +137,23 @@ class Settings(QWidget):
 
     def instrument(self, key):
         row = self.selected("instruments", key)
-        present = json.loads(row.get("specs", "{}"))
-        fields = [
-            ("code", "品种代码", ""),
-            ("name", "品种名称", ""),
-            ("market", "市场", MARKETS[0], MARKETS),
-            ("currency", "结算货币", "CNY"),
-            ("multiplier", "合约乘数", "1", REQUIRED_POSITIVE),
-        ]
+        dialog = instrument_form(self, row)
 
         def save(data):
-            specs = {k: data.pop(k) for k, _ in SPECS}
-            self.store.instrument(**data, specs=specs, key=key)
+            previous = json.loads(row.get("specs", "{}"))
+            updates = {name: data[name] for name in INSTRUMENT_SPECS if name in previous or data[name] != ""}
+            self.store.instrument(
+                **{name: data[name] for name in BASE_KEYS}, specs={**previous, **updates}, key=key
+            )
 
-        if form(
-            self,
-            "品种设置",
-            [(k, label, row.get(k, default), *types) for k, label, default, *types in fields]
-            + [
-                (
-                    k,
-                    label,
-                    present.get(k, "1" if k == "size" else ""),
-                    POSITIVE
-                    if k in {"size", "tick", "point", "price_point", "min_qty", "step"}
-                    else MONEY
-                    if k
-                    in {
-                        "fee_per_execution",
-                        "commission_per_unit",
-                        "tax_on_close",
-                        "close_today_fee",
-                        "close_prior_fee",
-                    }
-                    else None,
-                )
-                for k, label in SPECS
-            ],
-            save,
-        ):
+        dialog.action = save
+        if dialog.exec():
             self.refresh()
+
+    def seed_tags(self):
+        count = self.ext.seed_tags()
+        self.refresh()
+        message(self, "预设标签", f"新增 {count} 条预设标签。现有同名配置已保留。")
 
     def mod_definitions(self):
         fields = [(name, "字段", config) for name, config in self.host.plugins.registered("trade_field")]
@@ -260,16 +181,31 @@ class Settings(QWidget):
                 and not confirm(self, "停用定义", "保留历史关联，仅停止新增该字段或标签？")
             ):
                 raise ValueError("已取消停用")
-            self.ext.define(data["kind"], data["name"], json.loads(data["settings"]), data["active"], key)
+            try:
+                settings = json.loads(data["settings"])
+            except ValueError as exc:
+                raise FieldError("settings", "配置须为有效 JSON 对象，例如 {}") from exc
+            self.ext.define(data["kind"], data["name"], settings, data["active"], key)
 
         fields = [
             ("kind", "类别", row.get("kind"), (row["kind"],) if key else DEFINITION_TYPES),
-            ("name", "名称", row.get("name")),
+            ("name", "名称 *", row.get("name")),
             ("active", "启用", row.get("active", True), "bool"),
             ("settings", '配置 JSON（字段示例 {"type":"数值","stage":2}）', row.get("config", "{}"), "long"),
             ("reference", "字段类型参考", "、".join(FIELD_TYPES), "long"),
         ]
-        if form(self, "复盘定义", fields, save):
+        dialog = Form(
+            self,
+            "复盘定义",
+            fields,
+            sections=(
+                ("标签或字段", ("kind", "name", "active"), True),
+                ("配置及参考", ("settings", "reference"), True),
+            ),
+        )
+        dialog.fields["reference"].setReadOnly(True)
+        dialog.action = save
+        if dialog.exec():
             self.refresh()
 
     def rates(self):

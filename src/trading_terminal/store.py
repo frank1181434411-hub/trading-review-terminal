@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .accounting import configured_costs, currency_code, dated_rate, market_day, monetary_cost, opening_equity
 from .finance import ZERO, calculate, number, planned_risk
+from .instrument_terms import contract_factor, positive_field, validate_specs
 from .review_fields import STAGES
 from .numeric import FieldError
 
@@ -63,7 +64,24 @@ class Store:
         with self.db.read() as conn:
             return rows(conn.execute(f"SELECT * FROM {table} ORDER BY id"))
 
-    def account(self, name, kind, initial, currency, zone, platform="", fee=0, risk=0, notes="", key=None):
+    def account_profile(self, key):
+        return self.setting(f"account-profile/{key}", {}) if key is not None else {}
+
+    def account(
+        self,
+        name,
+        kind,
+        initial,
+        currency,
+        zone,
+        platform="",
+        fee=0,
+        risk=0,
+        notes="",
+        key=None,
+        *,
+        profile=None,
+    ):
         try:
             ZoneInfo(zone)
         except (ValueError, KeyError) as exc:
@@ -82,11 +100,15 @@ class Store:
             currency,
             zone,
             platform,
-            str(number(fee)),
-            str(number(risk)),
+            str(number(fee or 0)),
+            str(number(risk or 0)),
             notes,
         )
         with self.db.write() as conn:
+            if conn.execute(
+                "SELECT 1 FROM accounts WHERE name=? AND id IS NOT ?", (name.strip(), key)
+            ).fetchone():
+                raise FieldError("name", "账户名称已存在")
             if key is None:
                 key = conn.execute(
                     "INSERT INTO accounts VALUES (NULL,?,?,?,?,?,?,?,?,?,?)", (*values, now())
@@ -111,24 +133,41 @@ class Store:
                     (*values, key),
                 )
                 event = "account_changed"
+            if profile is not None:
+                identity = f"account-profile/{key}"
+                previous = conn.execute("SELECT value FROM settings WHERE key=?", (identity,)).fetchone()
+                data = json.loads(previous[0]) if previous else {}
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings VALUES(?,?)", (identity, packed({**data, **profile}))
+                )
         self.emit(event, id=key)
         return key
 
     def instrument(self, code, name, market, currency, multiplier, specs=None, key=None):
         code = code.strip().upper()
         currency = currency.strip().upper()
-        multiplier = number(multiplier)
-        specs = specs or {}
-        if (
-            not code
-            or not name.strip()
-            or len(currency) != 3
-            or multiplier <= 0
-            or number(specs.get("size") or 1) <= 0
-        ):
-            raise ValueError("请填写品种、三字母结算货币及正数合约参数")
+        multiplier = positive_field("multiplier", multiplier)
+        if not code:
+            raise FieldError("code", "品种代码不能为空")
+        if not name.strip():
+            raise FieldError("name", "品种名称不能为空")
+        if not market:
+            raise FieldError("market", "市场类别不能为空")
+        try:
+            currency_code(currency)
+        except ValueError as exc:
+            raise FieldError("currency", str(exc)) from exc
+        specs = dict(specs or {})
+        if specs.get("quote"):
+            try:
+                specs["quote"] = currency_code(specs["quote"])
+            except ValueError as exc:
+                raise FieldError("quote", str(exc)) from exc
         if specs.get("zone"):
-            ZoneInfo(specs["zone"])
+            try:
+                ZoneInfo(specs["zone"])
+            except (ValueError, KeyError) as exc:
+                raise FieldError("zone", "请选择有效 IANA 时区") from exc
         if specs.get("night_start"):
             try:
                 time.fromisoformat(specs["night_start"])
@@ -148,8 +187,15 @@ class Store:
         ):
             if specs.get(field) not in (None, ""):
                 specs[field] = str(number(specs[field]))
-        values = (code, name, market, currency, str(multiplier), packed(specs))
         with self.db.write() as conn:
+            if conn.execute("SELECT 1 FROM instruments WHERE code=? AND id IS NOT ?", (code, key)).fetchone():
+                raise FieldError("code", "品种代码已存在，可编辑原品种或使用不同代码")
+            previous = (
+                get(conn, "SELECT specs FROM instruments WHERE id=?", (key,)) if key is not None else None
+            )
+            specs = validate_specs(specs, json.loads(previous["specs"]) if previous else None)
+            contract_factor(multiplier, specs.get("size"))
+            values = (code, name.strip(), market, currency, str(multiplier), packed(specs))
             if key is None:
                 return conn.execute("INSERT INTO instruments VALUES (NULL,?,?,?,?,?,?)", values).lastrowid
             conn.execute(
@@ -191,7 +237,7 @@ class Store:
             raise ValueError("方向或风险数据无效")
         with self.using(conn) as db:
             asset = get(db, "SELECT * FROM instruments WHERE id=?", (instrument,))
-            factor = number(asset["multiplier"]) * number(json.loads(asset["specs"]).get("size") or 1)
+            factor = contract_factor(asset["multiplier"], json.loads(asset["specs"]).get("size"))
             key = db.execute(
                 """INSERT INTO trades(account_id,instrument_id,direction,created,factor,currency,
                               initial_risk,added_risk,source,external_id,disposition,requested_qty,opening_equity)

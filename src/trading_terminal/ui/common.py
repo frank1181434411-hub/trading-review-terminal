@@ -19,43 +19,32 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 
-from ..numeric import DecimalField, FieldError, format_number
+from ..numeric import DecimalField, FieldError
+from .controls import (
+    DecimalPriceSpin,
+    DictionaryField,
+    NumericInput,
+    PriceField,
+    SearchableDictCombo,
+    StrictEnumCombo,
+    TimezoneCombo,
+)
 from ..tasks import Cancelled, Task
 
 
-class SelectionBox(QComboBox):
-    def wheelEvent(self, event):
-        event.ignore()
+# Legacy import names remain available for external UI extensions.
+class SelectionBox(StrictEnumCombo):
+    def __init__(self, parent=None):
+        super().__init__(parent=parent)
 
 
-class DecimalEdit(QLineEdit):
-    def __init__(self, default, spec):
-        super().__init__("" if default is None else str(default))
-        self.spec = spec
-        self.display(True)
-
-    def display(self, grouped):
-        raw = self.text().strip()
-        if raw and len(raw) <= 120:
-            try:
-                value = self.spec.parse(raw)
-                if len(value) <= 160:
-                    self.setText(format_number(value, grouped=grouped))
-            except ValueError:
-                pass
-
-    def focusInEvent(self, event):
-        self.display(False)
-        super().focusInEvent(event)
-
-    def focusOutEvent(self, event):
-        self.display(True)
-        super().focusOutEvent(event)
+DecimalEdit = NumericInput
 
 
 def button(text, fn):
@@ -73,13 +62,7 @@ def ribbon(*widgets):
 
 
 def combo(options):
-    widget = SelectionBox()
-    for item in options:
-        if isinstance(item, tuple):
-            widget.addItem(*item)
-        else:
-            widget.addItem(item, item)
-    return widget
+    return StrictEnumCombo(options)
 
 
 def alert(parent, title, detail, icon=QMessageBox.Icon.Information):
@@ -180,24 +163,63 @@ class Grid(QTableWidget):
 
 
 class Form(QDialog):
-    def __init__(self, parent, title, fields):
+    def __init__(self, parent, title, fields, *, sections=()):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(620, 520)
+        screen = self.screen()
+        if screen:
+            area = screen.availableGeometry()
+            self.resize(min(620, max(360, area.width() - 64)), min(520, max(300, area.height() - 64)))
+        else:
+            self.resize(620, 520)
         self.fields = {}
         self.labels = {}
         self.validators = {}
         self.invalid = None
         layout = QVBoxLayout(self)
         body = QWidget()
-        form = QFormLayout(body)
+        contents = QVBoxLayout(body)
+        default_panel = QWidget()
+        contents.addWidget(default_panel)
+        form = QFormLayout(default_panel)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        by_field = {}
+        self.section_toggles = {}
+        for label, fields_in_section, expanded in sections:
+            toggle = QToolButton()
+            toggle.setText(label)
+            toggle.setObjectName("formSection")
+            toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            toggle.setCheckable(True)
+            contents.addWidget(toggle)
+            panel = QWidget()
+            subform = QFormLayout(panel)
+            subform.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            contents.addWidget(panel)
+
+            def expand(opened, target=panel, caption=toggle):
+                target.setVisible(opened)
+                caption.setArrowType(Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow)
+
+            toggle.toggled.connect(expand)
+            toggle.setChecked(expanded)
+            expand(expanded)
+            for field in fields_in_section:
+                by_field[field] = subform
+                self.section_toggles[field] = toggle
         for item in fields:
             key, label, default = item[:3]
             kind = item[3] if len(item) > 3 else None
-            if len(item) > 4:
+            if len(item) > 4 and item[4] is not None:
                 self.validators[key] = item[4]
-            if isinstance(kind, DecimalField):
-                widget = DecimalEdit(default, kind)
+            if isinstance(kind, PriceField):
+                widget = DecimalPriceSpin(kind.tick, default, kind.spec)
+            elif isinstance(kind, DecimalField):
+                widget = NumericInput(default, kind)
+            elif isinstance(kind, DictionaryField):
+                widget = SearchableDictCombo(kind.choices, default, allow_custom=kind.allow_custom)
+            elif kind in ("timezone", "optional_timezone"):
+                widget = TimezoneCombo(default, allow_empty=kind == "optional_timezone")
             elif kind == "long":
                 widget = QPlainTextEdit(str(default or ""))
                 widget.setMaximumHeight(86)
@@ -205,10 +227,7 @@ class Form(QDialog):
                 widget = QCheckBox()
                 widget.setChecked(bool(default))
             elif isinstance(kind, (tuple, list)):
-                widget = combo(kind)
-                index = widget.findData(default)
-                if index != -1:
-                    widget.setCurrentIndex(index)
+                widget = StrictEnumCombo(kind, default)
             else:
                 widget = QLineEdit("" if default is None else str(default))
                 if kind == "password":
@@ -217,8 +236,15 @@ class Form(QDialog):
             title = QLabel(label)
             title.setWordWrap(True)
             self.labels[key] = title
-            form.addRow(title, widget)
+            title.setBuddy(widget)
+            by_field.get(key, form).addRow(title, widget)
+            if len(item) > 5 and item[5]:
+                widget.setToolTip(item[5])
+                title.setToolTip(item[5])
+        default_panel.setVisible(form.rowCount() > 0)
+        contents.addStretch()
         self.scroll = QScrollArea()
+        self.scroll.setObjectName("editableForm")
         self.scroll.setWidgetResizable(True)
         self.scroll.setWidget(body)
         layout.addWidget(self.scroll)
@@ -243,21 +269,24 @@ class Form(QDialog):
         for key, field in self.fields.items():
             if isinstance(field, QPlainTextEdit):
                 value = field.toPlainText()
+            elif isinstance(field, SearchableDictCombo):
+                value = field.value(validate=False)
             elif isinstance(field, QComboBox):
                 value = field.currentData()
             elif isinstance(field, QCheckBox):
                 value = field.isChecked()
             else:
                 value = field.text().strip()
-            if isinstance(field, DecimalEdit) or validate:
-                try:
-                    if isinstance(field, DecimalEdit):
-                        value = field.spec.parse(value)
-                    if validate and key in self.validators:
-                        self.validators[key](value)
-                except ValueError as exc:
-                    if validate:
-                        raise FieldError(key, str(exc)) from exc
+            try:
+                if isinstance(field, (NumericInput, DecimalPriceSpin)):
+                    value = field.parse_value()
+                elif isinstance(field, SearchableDictCombo) and validate:
+                    value = field.value()
+                if validate and key in self.validators:
+                    self.validators[key](value)
+            except ValueError as exc:
+                if validate:
+                    raise FieldError(key, str(exc)) from exc
             data[key] = value
         return data
 
@@ -275,6 +304,8 @@ class Form(QDialog):
         if not self.invalid:
             self.error.setText(detail)
             return
+        if key in self.section_toggles:
+            self.section_toggles[key].setChecked(True)
         field, label = self.fields[key], self.labels[key]
         field.setStyleSheet("border: 1px solid #df6464;")
         label.setStyleSheet("color: #df6464;")

@@ -21,6 +21,7 @@ from ..review_fields import STAGES
 from ..numeric import DecimalField, MONEY, NONNEGATIVE, POSITIVE, REQUIRED_POSITIVE, RISK, SCORE
 from ..store import now
 from ..reports_import import aware_local
+from .controls import PriceField
 from .common import Form, Grid, button, combo, confirm, form, guarded, message, ribbon, show
 
 
@@ -235,21 +236,20 @@ class TradeDialog(QDialog):
             ("side", "开平", side, [("开仓 / 加仓", "open"), ("减仓 / 平仓", "close")]),
             ("execution_type", "类型", (leg.get("execution_type") or "").split("|")[0]),
         ]
-        fields.extend(
-            (
-                k,
-                label,
-                leg.get(k, default),
-                REQUIRED_POSITIVE
-                if k in {"qty", "price"}
-                else POSITIVE
-                if k in {"stop", "target", "reference"}
-                else NONNEGATIVE
-                if k == "spread"
-                else MONEY,
-            )
-            for k, label, default in names
-        )
+        tick = specs.get("tick")
+        try:
+            tick = number(tick) if tick else None
+        except ValueError:
+            tick = None
+        for key_name, label, default in names:
+            if key_name in {"price", "stop", "target", "reference"}:
+                spec = REQUIRED_POSITIVE if key_name == "price" else POSITIVE
+                kind = PriceField(tick, spec) if tick is not None and tick > 0 else spec
+            elif key_name == "qty":
+                kind = REQUIRED_POSITIVE
+            else:
+                kind = NONNEGATIVE if key_name == "spread" else MONEY
+            fields.append((key_name, label, leg.get(key_name, default), kind))
         units = [("货币金额", "money"), ("价格差", "difference"), ("Points（报价点）", "points")]
         fields += [
             ("spread_unit", "点差单位", "money", units),
