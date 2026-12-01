@@ -27,9 +27,8 @@ class MetaTrader:
 
     def __enter__(self):
         options = {"timeout": 5000}
-        if self.path:
-            options["path"] = self.path
-        if not self.api.initialize(**options):
+        args = (self.path,) if self.path else ()
+        if not self.api.initialize(*args, **options):
             raise ConnectionError(f"MT5 初始化失败 {self.api.last_error()[0]}")
         if self.api.account_info() is None:
             self.api.shutdown()
@@ -72,8 +71,14 @@ class MetaTrader:
         ]
 
 
-def read_file(path, mapping=None):
+def read_file(path, mapping=None, zone=None):
     path = Path(path)
+    if path.suffix.lower() in {".html", ".htm"}:
+        from .reports_import import parse_mt4_report
+
+        if not zone:
+            raise ValueError("MT4 报告需要指定经纪商时间的 IANA 时区")
+        return parse_mt4_report(path, zone)
     if path.suffix.lower() == ".xlsx":
         book = load_workbook(path, read_only=True, data_only=True)
         try:
@@ -99,6 +104,14 @@ def read_file(path, mapping=None):
     missing = set(REQUIRED) - set(columns)
     if missing:
         raise ValueError("缺少必要字段 " + "、".join(sorted(missing)))
+    if zone:
+        from .reports_import import aware_local
+
+        for index, row in enumerate(remapped, 2):
+            try:
+                row["timestamp"] = aware_local(str(row["timestamp"]), zone)
+            except (ValueError, KeyError) as exc:
+                raise ValueError(f"第 {index} 行的时间格式无效 {exc}") from exc
     return remapped
 
 

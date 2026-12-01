@@ -11,8 +11,14 @@ def main():
     parser.add_argument("--safe-mode", action="store_true")
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--strategy-worker", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    if args.strategy_worker:
+        from trading_terminal.strategy_worker import runtime
+
+        port, token, script = args.strategy_worker
+        return runtime(int(port), token, script)
     from trading_terminal.ui.app import run
 
     return run(args)

@@ -29,6 +29,7 @@ from ..store import Store
 from .analytics import Analytics
 from .common import SelectionBox, Worker, alert, button
 from .interchange import Interchange
+from .history import HistoryPanel, StrategyPanel
 from .journal import Journal
 from .settings import Funds, Mods, Settings
 from .theme import styles
@@ -77,10 +78,9 @@ class Window(QMainWindow):
             self.add_page(title, Analytics(self, period))
         self.add_page("多维归因分析", Analytics(self, attribution=True))
         self.add_page("资金管理", Funds(self))
-        for label in ("行情回放", "策略回测"):
-            item = QListWidgetItem(label + " · 待验证", self.nav)
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            item.setToolTip("本机 MT5 尚未连接，真实历史行情未完成验证。")
+        self.add_page("行情回放", HistoryPanel(self, replay=True))
+        self.add_page("策略回测", StrategyPanel(self))
+        self.add_page("历史行情图表", HistoryPanel(self, replay=False))
         self.add_page("数据导入导出", self.io)
         self.add_page("MOD 管理", Mods(self))
         self.add_page("系统设置", self.settings)
@@ -228,7 +228,16 @@ class Window(QMainWindow):
             )
 
     def background(
-        self, label, action, callback, *, cancellable=False, modal=False, quiet=False, with_task=False
+        self,
+        label,
+        action,
+        callback,
+        *,
+        cancellable=False,
+        modal=False,
+        quiet=False,
+        with_task=False,
+        on_error=None,
     ):
         progress = None
         worker = Worker(action, with_task=with_task)
@@ -269,6 +278,8 @@ class Window(QMainWindow):
                 self.statusBar().showMessage("作业已取消", 3500)
                 return
             if error:
+                if on_error:
+                    on_error()
                 if quiet:
                     logging.error("%s %s", label, result)
                 else:
@@ -298,7 +309,10 @@ def workspace(args):
         return args.workspace.resolve()
     if getattr(sys, "frozen", False):
         folder = Path(sys.executable).resolve().parent
-        return folder.parent.parent if folder.parent.name.lower() == "dist" else folder
+        for directory in folder.parents:
+            if (directory / "AGENTS.md").is_file() and (directory / "dist") in folder.parents:
+                return directory
+        return folder
     return Path(__file__).resolve().parents[3]
 
 

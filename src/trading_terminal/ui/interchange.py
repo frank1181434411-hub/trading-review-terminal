@@ -1,5 +1,5 @@
 import json
-from datetime import date, datetime
+from datetime import date, datetime, UTC, timedelta
 from pathlib import Path
 
 from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QProgressDialog, QVBoxLayout, QWidget
@@ -7,6 +7,8 @@ from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QProgressDialog,
 from ..ai import prepare, save
 from ..excel import export_xlsx
 from ..market import cache_bars, indexed
+from ..market_sync import synchronize
+from ..store import utc
 from ..providers import REQUIRED, import_executions, read_file
 from .common import Grid, alert, button, confirm, form, guarded, message, ribbon
 from .network import NetworkRequest
@@ -28,7 +30,9 @@ class Interchange(QWidget):
         )
         layout.addLayout(
             ribbon(
-                button("缓存真实本地 K 线", self.market_file), button("行情缓存目录索引", self.market_index)
+                button("缓存真实本地 K 线", self.market_file),
+                button("行情缓存目录索引", self.market_index),
+                button("同步 MT5 历史行情", self.sync_market),
             )
         )
         if host.plugins.registered("importer") or host.plugins.registered("exporter"):
@@ -154,6 +158,43 @@ class Interchange(QWidget):
                 with_task=True,
             )
 
+    def sync_market(self):
+        end = datetime.now(UTC).replace(second=0, microsecond=0)
+        start = end - timedelta(days=1)
+        fields = [
+            ("symbol", "MT5 品种代码", ""),
+            ("start", "开始时间（含 UTC 偏移）", start.isoformat(), None, utc),
+            ("end", "结束时间（含 UTC 偏移）", end.isoformat(), None, utc),
+            ("price", "Tick 报价口径", "bid", [("买价", "bid"), ("卖价", "ask"), ("实际成交价", "last")]),
+            ("path", "MT5 终端路径（留空自动查找）", ""),
+        ]
+        values = {}
+        if not form(self, "查询 MT5 历史行情", fields, values.update):
+            return
+
+        def work(task):
+            return synchronize(
+                self.host.store,
+                values["symbol"],
+                datetime.fromisoformat(utc(values["start"])),
+                datetime.fromisoformat(utc(values["end"])),
+                values["price"],
+                values["path"] or None,
+                task,
+            )
+
+        def done(result):
+            precision, count, gaps, specs = result
+            message(
+                self,
+                "MT5 行情同步完成",
+                f"{precision} · {count:,} 根 · 间隔 {gaps} 处\n"
+                f"合约大小 {specs['trade_contract_size']} · 报价点 {specs['point']} · "
+                f"最小成交量 {specs['volume_min']} · 终端点差 {specs['spread']} 点",
+            )
+
+        self.host.background("查询 MT5", work, done, cancellable=True, with_task=True)
+
     def market_index(self):
         lines = [
             f"{row['symbol']} / {row['source']} / {row['resolution']} / {row['first']} 至 {row['last']}"
@@ -169,19 +210,23 @@ class Interchange(QWidget):
         if not account:
             message(self, "导入", "请先创建目标账户。")
             return
-        path, _ = QFileDialog.getOpenFileName(self, "选择报告", "", "交易报告 (*.csv *.xlsx)")
+        path, _ = QFileDialog.getOpenFileName(self, "选择报告", "", "交易报告 (*.csv *.xlsx *.htm *.html)")
         if not path:
             return
         input_data = {}
         expected = "、".join(REQUIRED)
+        html = Path(path).suffix.lower() in {".htm", ".html"}
         if not form(
             self,
             "导入字段映射",
             [
-                ("source", "来源名称", "report"),
-                ("mapping", f"表头映射 JSON，目标必填 {expected}", "{}", "long"),
+                ("source", "来源名称", "MT4" if html else "report"),
+                ("zone", "报告时区（IANA，ISO 时区已明确可留空）", self.host.zone().key if html else ""),
+                ("mapping", f"CSV 或 XLSX 表头映射 JSON，目标必填 {expected}", "{}", "long"),
             ],
-            lambda data: input_data.update(source=data["source"], mapping=json.loads(data["mapping"])),
+            lambda data: input_data.update(
+                source=data["source"], mapping=json.loads(data["mapping"]), zone=data["zone"] or None
+            ),
         ):
             return
 
@@ -201,7 +246,12 @@ class Interchange(QWidget):
                     modal=True,
                 )
 
-        self.host.background("读取报告", lambda: read_file(path, input_data["mapping"]), preview, modal=True)
+        self.host.background(
+            "读取报告",
+            lambda: read_file(path, input_data["mapping"], input_data["zone"]),
+            preview,
+            modal=True,
+        )
 
     def imported(self, count):
         self.host.refresh()

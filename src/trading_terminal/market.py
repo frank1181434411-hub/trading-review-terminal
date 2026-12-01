@@ -8,7 +8,7 @@ import duckdb
 from openpyxl import load_workbook
 
 from .finance import number
-from .store import get, rows, utc
+from .store import get, packed, rows, utc
 from .tasks import Task
 
 COLUMNS = ("timestamp", "open", "high", "low", "close")
@@ -39,7 +39,16 @@ def cache_bars(store, path, symbol, source, resolution, *, price_basis="raw", ta
 
 
 def cache_rows(
-    store, source_rows, symbol, source, resolution, price_basis="raw", task=None, *, verified=False
+    store,
+    source_rows,
+    symbol,
+    source,
+    resolution,
+    price_basis="raw",
+    task=None,
+    *,
+    verified=False,
+    source_specs=None,
 ):
     task = task or Task()
     if not symbol.strip() or not source.strip() or resolution not in RESOLUTION:
@@ -97,13 +106,13 @@ def cache_rows(
                         task.report(count, 0, f"已写入 {count:,} 根 K 线")
                 if batch:
                     flush(conn)
-            if not count:
-                raise ValueError("文件没有行情数据")
+            if not count or (verified and count < 2):
+                raise ValueError("行情为空或真实历史行情少于两根 K 线")
             task.check()
             with store.db.write() as conn:
                 key = conn.execute(
-                    """INSERT INTO market_index(source,symbol,resolution,first,last,path,price_basis,feed_verified)
-                    VALUES(?,?,?,?,?,?,?,?)""",
+                    """INSERT INTO market_index(source,symbol,resolution,first,last,path,price_basis,feed_verified,source_specs)
+                    VALUES(?,?,?,?,?,?,?,?,?)""",
                     (
                         source,
                         symbol.upper(),
@@ -113,6 +122,7 @@ def cache_rows(
                         str(folder),
                         price_basis,
                         int(verified),
+                        packed(source_specs or {}),
                     ),
                 ).lastrowid
                 conn.executemany(
@@ -161,6 +171,31 @@ def viewport(store, market_id, end, *, start=None, limit=VIEW_LIMIT, executable=
             (shards, start, end, limit),
         ).fetchall()
     return [dict(zip(COLUMNS, row)) for row in reversed(data)]
+
+
+def chronological(store, market_id, start, end, *, executable=False, task=None):
+    task = task or Task()
+    start, end = utc(start), utc(end)
+    with store.db.read() as conn:
+        dataset = get(conn, "SELECT * FROM market_index WHERE id=?", (market_id,))
+        if executable and (not dataset["feed_verified"] or dataset["price_basis"] != "raw"):
+            raise ValueError("回放或撮合需要经验证的真实原始行情")
+        shards = conn.execute(
+            """SELECT path FROM market_shards WHERE market_id=? AND first<=? AND last>=?
+                              ORDER BY first""",
+            (market_id, end, start),
+        ).fetchall()
+    with duckdb.connect(config={"threads": 2}) as conn:
+        for (path,) in shards:
+            task.check()
+            batch = conn.execute(
+                """SELECT * FROM read_parquet(?) WHERE timestamp>=? AND timestamp<=?
+                                   ORDER BY timestamp""",
+                (path, start, end),
+            ).fetchall()
+            for row in batch:
+                task.check()
+                yield dict(zip(COLUMNS, row))
 
 
 def indexed(store):
