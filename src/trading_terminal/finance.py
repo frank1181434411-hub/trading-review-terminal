@@ -17,10 +17,14 @@ class Result:
     qty: Decimal = ZERO
     average: Decimal = ZERO
     entry: Decimal = ZERO
+    first_entry: Decimal | None = None
+    opened_qty: Decimal = ZERO
     exit: Decimal = ZERO
     gross: Decimal = ZERO
     net: Decimal = ZERO
     fee: Decimal = ZERO
+    tax: Decimal = ZERO
+    commission: Decimal = ZERO
     spread: Decimal = ZERO
     slippage: Decimal = ZERO
     swap: Decimal = ZERO
@@ -55,7 +59,9 @@ def calculate(legs, direction, factor, initial_risk=None, added_risk=None):
             raise ValueError("交易已清仓，后续开仓须建立新的主交易单")
         realized = ZERO
         if leg["side"] == "open":
-            result.opened = result.opened or time
+            if result.opened is None:
+                result.opened = time
+                result.first_entry = price
             result.average = (
                 price if not result.qty else (result.average * result.qty + price * qty) / (result.qty + qty)
             )
@@ -81,16 +87,21 @@ def calculate(legs, direction, factor, initial_risk=None, added_risk=None):
             number(leg.get(key, 0)) for key in ("fee", "spread", "swap", "adjustment")
         )
         slip = execution_slippage(leg, direction, factor)
+        tax = number(leg.get("tax") or 0)
+        commission = number(leg.get("commission") or 0)
         result.fee += fee
+        result.tax += tax
+        result.commission += commission
         result.spread += spread
         result.slippage += slip
         result.swap += swap
         result.adjustment += adjustment
         result.gross += realized
-        delta = realized - fee + swap + adjustment
+        delta = realized - fee - tax - commission + swap + adjustment
         result.net += delta
         events.append((time, delta))
     result.entry = ratio(in_value, bought) or ZERO
+    result.opened_qty = bought
     result.exit = ratio(out_value, sold) or ZERO
     if initial_risk is not None and number(initial_risk) > 0:
         result.r = result.net / number(initial_risk)
@@ -154,7 +165,14 @@ def summarize(rows):
         "平均持仓秒数": ratio(sum(map(Decimal, seconds), ZERO), len(seconds)),
         **{
             label: sum((number(row.get(key, 0)) for row in rows), ZERO)
-            for key, label in (("fee", "手续费"), ("spread", "点差"), ("slippage", "滑点"))
+            for key, label in (
+                ("fee", "手续费"),
+                ("tax", "税费"),
+                ("commission", "佣金"),
+                ("swap", "隔夜利息"),
+                ("spread", "点差"),
+                ("slippage", "滑点"),
+            )
         },
     }
 

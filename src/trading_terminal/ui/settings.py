@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from datetime import date
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
@@ -9,7 +10,7 @@ from ..ai import SERVICE
 from ..backup import backup, check, migrate_database, restore
 from ..extensions import DEFINITION_TYPES, FIELD_TYPES, Extensions
 from ..finance import number
-from ..store import rows
+from ..store import rows, utc
 from ..numeric import (
     MONEY,
     POSITIVE,
@@ -19,7 +20,7 @@ from ..numeric import (
     RISK,
     FieldError,
 )
-from .common import Grid, button, confirm, form, guarded, message, ribbon
+from .common import Form, Grid, button, confirm, form, guarded, message, ribbon
 
 MARKETS = ("黄金及贵金属", "外汇", "股票", "股指", "商品期货", "股指期货", "自定义")
 SPECS = (
@@ -36,7 +37,14 @@ SPECS = (
     ("spread", "默认点差"),
     ("slippage", "默认滑点"),
     ("zone", "交易时区"),
-    ("calendar", "交易日历"),
+    ("calendar", "交易日历（例如 XSHG、XNYS）"),
+    ("night_start", "夜盘开始（HH:MM）"),
+    ("night_end", "夜盘跨日结束（HH:MM，默认 03:00）"),
+    ("fee_per_execution", "品种每笔手续费"),
+    ("commission_per_unit", "每交易单位佣金"),
+    ("tax_on_close", "平仓税率（如 0.001）"),
+    ("close_today_fee", "每单位平今手续费"),
+    ("close_prior_fee", "每单位平昨手续费"),
 )
 
 
@@ -79,6 +87,7 @@ class Settings(QWidget):
                 button("深色 / 浅色", host.toggle_theme),
                 button("涨跌配色", host.toggle_colors),
                 button("汇率", self.rates),
+                button("历史汇率", self.historical_rate),
                 button("交易日历", self.calendar),
                 button("目录设置", self.paths),
             )
@@ -122,12 +131,56 @@ class Settings(QWidget):
             ("notes", "备注", "", "long"),
         ]
         saved = []
-        if form(
+        dialog = Form(
             self,
             "账户设置",
             [(k, label, row.get(k, default), *types) for k, label, default, *types in fields],
-            lambda d: saved.append(self.store.account(**d, key=key)),
-        ):
+        )
+        if key:
+            with self.store.db.read() as conn:
+                locked = conn.execute(
+                    "SELECT 1 FROM trades WHERE account_id=? UNION ALL SELECT 1 FROM cash WHERE account_id=?",
+                    (key, key),
+                ).fetchone()
+            if locked:
+                dialog.fields["currency"].setReadOnly(True)
+        hints = QLabel()
+        hints.setWordWrap(True)
+        dialog.layout().insertWidget(0, hints)
+        defaults = {
+            "CNY": ("Asia/Shanghai", "券商或期货交易平台", "境内股票及期货"),
+            "USD": ("America/New_York", "MT5 或美股券商", "美元计价外汇、美股"),
+            "HKD": ("Asia/Hong_Kong", "港股券商", "港股"),
+            "EUR": ("Europe/Paris", "MT5 或欧股券商", "欧元计价资产"),
+            "JPY": ("Asia/Tokyo", "日股券商", "日元计价资产"),
+        }
+
+        def recommend():
+            code = dialog.fields["currency"].text().upper()
+            zone, platform, assets = defaults.get(code, ("Asia/Shanghai", "自选平台", "自选品种"))
+            if not key and not dialog.fields["zone"].isModified():
+                dialog.fields["zone"].setText(zone)
+            dialog.fields["platform"].setPlaceholderText(platform)
+            hints.setText(f"建议时区 {zone} · 平台 {platform} · 品种 {assets} · 初次记账可选择模拟账户。")
+
+        dialog.fields["currency"].textEdited.connect(lambda _: recommend())
+        recommend()
+
+        def save(data):
+            if row and (number(data["initial"]) != number(row["initial"]) or data["zone"] != row["zone"]):
+                if not confirm(
+                    dialog,
+                    "重算历史统计",
+                    "变更后将按新初始资金或统计时区重算历史报表，已固定的开仓基准保留。确定继续吗？",
+                ):
+                    raise FieldError(
+                        "initial" if number(data["initial"]) != number(row["initial"]) else "zone",
+                        "已取消变更",
+                    )
+            saved.append(self.store.account(**data, key=key))
+
+        dialog.action = save
+        if dialog.exec():
             self.host.reload_accounts(saved[0])
 
     def instrument(self, key):
@@ -154,7 +207,18 @@ class Settings(QWidget):
                     k,
                     label,
                     present.get(k, "1" if k == "size" else ""),
-                    POSITIVE if k in {"size", "tick", "point", "min_qty", "step"} else None,
+                    POSITIVE
+                    if k in {"size", "tick", "point", "min_qty", "step"}
+                    else MONEY
+                    if k
+                    in {
+                        "fee_per_execution",
+                        "commission_per_unit",
+                        "tax_on_close",
+                        "close_today_fee",
+                        "close_prior_fee",
+                    }
+                    else None,
                 )
                 for k, label in SPECS
             ],
@@ -217,6 +281,20 @@ class Settings(QWidget):
             "自定义换算汇率",
             [("rates", "汇率 JSON", json.dumps(self.store.setting("rates", {})), "long")],
             save,
+        )
+
+    def historical_rate(self):
+        form(
+            self,
+            "登记历史汇率",
+            [
+                ("source", "来源币种", "USD"),
+                ("target", "目标币种", "CNY"),
+                ("day", "生效日期", date.today().isoformat(), None, date.fromisoformat),
+                ("rate", "每单位来源币兑换目标币", "", REQUIRED_POSITIVE),
+                ("provenance", "汇率来源", ""),
+            ],
+            lambda data: self.store.save_rate(**data),
         )
 
     def calendar(self):
@@ -346,7 +424,7 @@ class Funds(QWidget):
         super().__init__()
         self.host = host
         layout = QVBoxLayout(self)
-        layout.addLayout(ribbon(button("新增资金流水", self.add)))
+        layout.addLayout(ribbon(button("新增资金流水", self.add), button("每日净值快照", self.snapshot)))
         self.grid = Grid(("编号", "UTC 时间", "类型", "净金额", "关联划转", "备注"))
         layout.addWidget(self.grid)
 
@@ -365,6 +443,39 @@ class Funds(QWidget):
             ]
         )
 
+    def snapshot(self):
+        account = self.host.account()
+        if not account:
+            return
+        from datetime import datetime, timedelta
+        from .common import show
+
+        box = {}
+        selected = datetime.now(self.host.zone()).date() - timedelta(days=1)
+        if not form(
+            self,
+            "生成每日净值快照",
+            [("day", "自然日", selected.isoformat(), None, date.fromisoformat)],
+            box.update,
+        ):
+            return
+
+        def done(result):
+            balance, floating, equity = result
+            message(
+                self,
+                "每日净值快照",
+                f"资金余额 {show(balance)}\n浮动盈亏 {show(floating) if floating is not None else '行情不可用'}"
+                f"\n账户净值 {show(equity) if equity is not None else '行情不可用'}",
+            )
+
+        self.host.background(
+            "计算每日净值",
+            lambda: self.host.reporting.daily_snapshot(account, date.fromisoformat(box["day"])),
+            done,
+            modal=True,
+        )
+
     def add(self):
         from datetime import datetime
 
@@ -376,7 +487,7 @@ class Funds(QWidget):
         ]
         stamp = datetime.now(self.host.zone()).isoformat()
         fields = [
-            ("timestamp", "资金时间（含偏移）", stamp),
+            ("timestamp", "资金时间（含偏移）", stamp, None, utc),
             ("kind", "类型", "入金", ("入金", "出金", "划转", "利息", "分红", "其他")),
             ("amount", "金额", "", REQUIRED_MONEY),
             ("recipient", "划转收款账户", None, choices),

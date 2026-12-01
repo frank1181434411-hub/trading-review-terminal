@@ -2,12 +2,13 @@ import json
 import logging
 from collections import defaultdict
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from .accounting import configured_costs, currency_code, dated_rate, market_day, opening_equity
 from .finance import ZERO, calculate, number, planned_risk
 from .review_fields import STAGES
 from .numeric import FieldError
@@ -101,6 +102,9 @@ class Store:
                     ).fetchone()
                 ):
                     raise FieldError("currency", "已有交易或流水的账户不能更改基础结算货币")
+                current = conn.execute("SELECT initial,zone FROM accounts WHERE id=?", (key,)).fetchone()
+                if number(current[0]) != number(initial) or current[1] != zone:
+                    conn.execute("DELETE FROM daily_equity WHERE account_id=?", (key,))
                 conn.execute(
                     """UPDATE accounts SET name=?,kind=?,initial=?,currency=?,zone=?,
                                platform=?,fee=?,risk=?,notes=? WHERE id=?""",
@@ -125,6 +129,25 @@ class Store:
             raise ValueError("请填写品种、三字母结算货币及正数合约参数")
         if specs.get("zone"):
             ZoneInfo(specs["zone"])
+        if specs.get("night_start"):
+            try:
+                time.fromisoformat(specs["night_start"])
+                if specs.get("night_end"):
+                    time.fromisoformat(specs["night_end"])
+                import exchange_calendars
+
+                exchange_calendars.get_calendar(specs["calendar"])
+            except (ValueError, KeyError) as exc:
+                raise FieldError("night_start", "请输入有效夜盘开始时间和交易所日历") from exc
+        for field in (
+            "fee_per_execution",
+            "commission_per_unit",
+            "tax_on_close",
+            "close_today_fee",
+            "close_prior_fee",
+        ):
+            if specs.get(field) not in (None, ""):
+                specs[field] = str(number(specs[field]))
         values = (code, name, market, currency, str(multiplier), packed(specs))
         with self.db.write() as conn:
             if key is None:
@@ -145,8 +168,25 @@ class Store:
             yield conn
 
     def trade(
-        self, account, instrument, direction, risk=None, added=None, source="manual", external=None, conn=None
+        self,
+        account,
+        instrument,
+        direction,
+        risk=None,
+        added=None,
+        source="manual",
+        external=None,
+        conn=None,
+        *,
+        disposition="正常",
+        requested_qty=None,
+        opening_equity_value=None,
     ):
+        self.validate_disposition(disposition, requested_qty)
+        if opening_equity_value not in (None, ""):
+            opening_equity_value = str(number(opening_equity_value))
+        else:
+            opening_equity_value = None
         if direction not in {-1, 1} or any(number(v) < 0 for v in (risk, added) if v is not None):
             raise ValueError("方向或风险数据无效")
         with self.using(conn) as db:
@@ -154,7 +194,8 @@ class Store:
             factor = number(asset["multiplier"]) * number(json.loads(asset["specs"]).get("size") or 1)
             key = db.execute(
                 """INSERT INTO trades(account_id,instrument_id,direction,created,factor,currency,
-                              initial_risk,added_risk,source,external_id) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                              initial_risk,added_risk,source,external_id,disposition,requested_qty,opening_equity)
+                              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     account,
                     instrument,
@@ -166,11 +207,41 @@ class Store:
                     str(number(added)) if added is not None else None,
                     source,
                     external,
+                    disposition,
+                    str(number(requested_qty)) if requested_qty not in (None, "") else None,
+                    opening_equity_value,
                 ),
             ).lastrowid
         if conn is None:
             self.emit("trade_created", id=key)
         return key
+
+    @staticmethod
+    def validate_disposition(disposition, qty):
+        if disposition not in {"正常", "已撤单", "观察未成交"}:
+            raise FieldError("disposition", "订单状态无效")
+        if qty not in (None, "") and number(qty) <= 0:
+            raise FieldError("requested_qty", "计划成交数量须为正")
+
+    def set_disposition(self, trade, disposition, requested_qty=None):
+        self.validate_disposition(disposition, requested_qty)
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE trades SET disposition=?,requested_qty=? WHERE id=?",
+                (disposition, str(number(requested_qty)) if requested_qty not in (None, "") else None, trade),
+            )
+        self.emit("trade_updated", id=trade)
+
+    def set_opening_equity(self, trade, value):
+        value = number(value)
+        with self.db.write() as conn:
+            cursor = conn.execute(
+                "UPDATE trades SET opening_equity=? WHERE id=? AND opening_equity IS NULL",
+                (str(value), trade),
+            )
+            if not cursor.rowcount:
+                raise FieldError("opening_equity", "开仓净值基准已经固定")
+        self.emit("trade_updated", id=trade)
 
     def details(self, trade, conn=None):
         if conn is None:
@@ -191,15 +262,32 @@ class Store:
             record["factor"],
             *(plan.get(name) for name in ("目标开仓价格", "预设止损", "预设止盈", "计划仓位")),
         )
-        effective = number(record["initial_risk"] or 0) or risk
+        effective = number(record["locked_risk"] or record["initial_risk"] or 0) or risk
         result, _ = calculate(legs, record["direction"], record["factor"], effective, record["added_risk"])
         value = {**result.payload(), "risk": effective, "planned_ratio": reward}
-        conn.execute("UPDATE trades SET closed=?,result=? WHERE id=?", (result.closed, packed(value), key))
+        equity = record["opening_equity"]
+        basis_time = record["basis_time"]
+        if result.opened and not basis_time:
+            equity = equity if equity is not None else opening_equity(conn, record, result.opened, self.rate)
+            basis_time = result.opened
+        locked = record["locked_risk"] or (str(effective) if result.opened and effective else None)
+        conn.execute(
+            "UPDATE trades SET closed=?,result=?,locked_risk=?,opening_equity=?,basis_time=? WHERE id=?",
+            (
+                result.closed,
+                packed(value),
+                locked,
+                str(equity) if equity is not None else None,
+                basis_time,
+                key,
+            ),
+        )
         return record["closed"], result.closed
 
     def execution(self, trade, data, key=None, conn=None):
         dtype = data.get("execution_type") or ("开仓" if data["side"] == "open" else "主动平仓")
         dtype = dtype.removesuffix("|手动滑点")
+        plain_type = dtype
         if data.get("manual_slippage"):
             dtype += "|手动滑点"
         money = [
@@ -213,9 +301,9 @@ class Store:
         if any(number(v) <= 0 for v in optional if v is not None) or number(money[3]) < 0:
             raise ValueError("止盈、止损及参考价必须为正，点差成本不得为负")
         if optional[2] is None and data["side"] == "close":
-            if dtype in {"止损", "止损出场"}:
+            if plain_type in {"止损", "止损出场"}:
                 optional[2] = optional[0]
-            elif dtype in {"止盈", "止盈出场"}:
+            elif plain_type in {"止盈", "止盈出场"}:
                 optional[2] = optional[1]
         external_pnl = data.get("platform_pnl")
         values = (
@@ -230,23 +318,62 @@ class Store:
             str(number(external_pnl)) if external_pnl not in (None, "") else None,
         )
         with self.using(conn) as db:
+            if data.get("source", "manual") == "manual" and any(
+                data.get(k) in (None, "") for k in ("fee", "commission", "tax")
+            ):
+                terms = get(
+                    db,
+                    """SELECT i.specs,t.factor,a.fee,a.zone FROM trades t JOIN instruments i ON i.id=t.instrument_id
+                    JOIN accounts a ON a.id=t.account_id WHERE t.id=?""",
+                    (trade,),
+                )
+                specs = json.loads(terms["specs"])
+                earlier = rows(
+                    db.execute(
+                        """SELECT * FROM executions WHERE trade_id=?
+                    AND (timestamp<? OR (timestamp=? AND id<?)) AND id IS NOT ?
+                    ORDER BY timestamp,id""",
+                        (trade, values[0], values[0], key or 2**63 - 1, key),
+                    )
+                )
+                zone = ZoneInfo(terms["zone"])
+                defaults = configured_costs(
+                    specs,
+                    terms["fee"],
+                    {**data, "timestamp": values[0]},
+                    terms["factor"],
+                    earlier,
+                    lambda stamp: market_day(stamp, zone, specs),
+                )
+            else:
+                defaults = dict.fromkeys(("fee", "tax", "commission"), 0)
+            charges = tuple(
+                str(number(data[k] if data.get(k) not in (None, "") else defaults[k]))
+                for k in ("fee", "tax", "commission")
+            )
+            values = (*values[:4], charges[0], *values[5:])
             if key is None:
                 db.execute(
-                    "INSERT INTO executions VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (trade, *values),
+                    "INSERT INTO executions VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (trade, *values, *charges[1:]),
                 )
                 event = "execution_added"
             else:
                 cursor = db.execute(
                     """UPDATE executions SET timestamp=?,side=?,qty=?,price=?,fee=?,spread=?,
                   slippage=?,swap=?,adjustment=?,stop=?,target=?,reference=?,execution_type=?,notes=?,
-                  external_id=?,source=?,platform_pnl=? WHERE id=? AND trade_id=?""",
-                    (*values, key, trade),
+                  external_id=?,source=?,platform_pnl=?,tax=?,commission=? WHERE id=? AND trade_id=?""",
+                    (*values, *charges[1:], key, trade),
                 )
                 if not cursor.rowcount:
                     raise ValueError("成交不存在")
                 event = "trade_updated"
-            previous, closed = self.recalculate(trade, db)
+            try:
+                previous, closed = self.recalculate(trade, db)
+            except ValueError as exc:
+                if "平仓数量" in str(exc):
+                    raise FieldError("qty", str(exc)) from exc
+                raise
         if conn is None:
             self.emit(event, id=trade)
             if closed and not previous:
@@ -263,7 +390,11 @@ class Store:
         if any(number(v) < 0 for v in values if v is not None):
             raise ValueError("风险金额不能为负")
         with self.db.write() as conn:
-            conn.execute("UPDATE trades SET initial_risk=?,added_risk=? WHERE id=?", (*values, trade))
+            conn.execute(
+                """UPDATE trades SET initial_risk=CASE WHEN locked_risk IS NULL THEN ? ELSE initial_risk END,
+                         added_risk=? WHERE id=?""",
+                (*values, trade),
+            )
             self.recalculate(trade, conn)
         self.emit("trade_updated", id=trade)
 
@@ -318,9 +449,11 @@ class Store:
                 raise FieldError("timestamp", "标记时间应不早于最新成交，也不能晚于现在")
             if price <= 0:
                 raise ValueError("估值价格必须为正")
+            conn.execute("INSERT OR REPLACE INTO mark_history VALUES(?,?,?)", (trade, timestamp, str(price)))
             conn.execute(
                 """INSERT INTO marks VALUES(?,?,?)
-                         ON CONFLICT(trade_id) DO UPDATE SET price=excluded.price,timestamp=excluded.timestamp""",
+                         ON CONFLICT(trade_id) DO UPDATE SET price=excluded.price,timestamp=excluded.timestamp
+                         WHERE excluded.timestamp>=marks.timestamp""",
                 (trade, str(price), timestamp),
             )
         self.emit("trade_updated", id=trade)
@@ -334,13 +467,33 @@ class Store:
             row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
             return json.loads(row[0]) if row else default
 
-    def rate(self, source, target):
+    def save_rate(self, source, target, day, rate, provenance):
+        source, target = currency_code(source), currency_code(target)
+        day = date.fromisoformat(day) if isinstance(day, str) else day
+        rate = number(rate)
+        if source == target or rate <= 0 or not provenance.strip():
+            raise ValueError("汇率须为不同币种、正数并填写来源")
+        with self.db.write() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO fx_rates VALUES(?,?,?,?,?)",
+                (source, target, day.isoformat(), str(rate), provenance.strip()),
+            )
+
+    def rate(self, source, target, day=None, *, conn=None):
         if source == target:
             return Decimal(1)
-        rates = self.setting("rates", {})
+        if conn is None:
+            with self.db.read() as db:
+                return self.rate(source, target, day, conn=db)
+        historical = dated_rate(conn, source, target, day)
+        if historical is not None:
+            return historical
+        row = conn.execute("SELECT value FROM settings WHERE key='rates'").fetchone()
+        rates = json.loads(row[0]) if row else {}
         direct = rates.get(f"{source}/{target}")
         inverse = rates.get(f"{target}/{source}")
-        rate = number(direct) if direct else (Decimal(1) / number(inverse) if inverse else ZERO)
+        inverse = number(inverse) if inverse else ZERO
+        rate = number(direct) if direct else (Decimal(1) / inverse if inverse > 0 else ZERO)
         if rate <= 0:
             raise ValueError(f"缺少有效汇率 {source}/{target}")
         return rate
@@ -363,7 +516,11 @@ class Store:
                 raise FieldError("recipient", "请指定另一收款账户")
             source = get(conn, "SELECT currency FROM accounts WHERE id=?", (account,))["currency"]
             target = get(conn, "SELECT currency FROM accounts WHERE id=?", (recipient,))["currency"]
-            received = number(incoming) if incoming not in (None, "") else amount * self.rate(source, target)
+            received = (
+                number(incoming)
+                if incoming not in (None, "")
+                else amount * self.rate(source, target, datetime.fromisoformat(timestamp).date(), conn=conn)
+            )
             if received <= 0 or (source == target and received != amount):
                 raise FieldError("incoming", "到账金额无效")
             transfer = uuid4().hex
@@ -379,13 +536,17 @@ class Store:
         clauses = {
             "active": "t.deleted=0",
             "closed": "t.deleted=0 AND t.closed IS NOT NULL",
-            "open": "t.deleted=0 AND t.closed IS NULL",
+            "open": (
+                "t.deleted=0 AND t.closed IS NULL AND (t.disposition='正常' OR "
+                "EXISTS (SELECT 1 FROM executions e WHERE e.trade_id=t.id))"
+            ),
+            "unfilled": "t.deleted=0 AND t.closed IS NULL AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.trade_id=t.id)",
             "deleted": "t.deleted=1",
         }
         with self.db.read() as conn:
             return rows(
                 conn.execute(
-                    f"""SELECT t.*,i.code,i.market FROM trades t JOIN instruments i
+                    f"""SELECT t.*,i.code,i.market,i.specs FROM trades t JOIN instruments i
               ON i.id=t.instrument_id WHERE t.account_id=? AND {clauses[status]}
               AND (i.code LIKE ? OR CAST(t.id AS TEXT)=?) ORDER BY t.id DESC LIMIT ? OFFSET ?""",
                     (account, f"%{search}%", search, limit, offset),

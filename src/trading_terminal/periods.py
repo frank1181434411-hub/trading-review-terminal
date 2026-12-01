@@ -1,12 +1,13 @@
 import calendar
 import json
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from .accounting import market_day
 from .extensions import Extensions
-from .finance import ZERO, calculate, drawdown, number, ratio, sharpe, summarize
-from .store import get, rows
+from .finance import ZERO, calculate, drawdown, number, ratio, sharpe, summarize, unrealized
+from .store import get, rows, utc
 
 PERIODS = ("日", "周", "月", "年")
 
@@ -48,6 +49,10 @@ def matches(candidate, filters):
 
 def local_day(timestamp, zone):
     return datetime.fromisoformat(timestamp).astimezone(zone).date()
+
+
+def campaign_day(timestamp, zone, specs):
+    return market_day(timestamp, zone, specs) if specs.get("night_start") else local_day(timestamp, zone)
 
 
 class Reporting:
@@ -97,7 +102,12 @@ class Reporting:
                 currency = target or account["currency"]
                 sql = "t.account_id=? AND t.deleted=0 AND t.closed IS NOT NULL"
                 args = [account_id]
-                if start and start > date.min:
+                has_night = conn.execute(
+                    """SELECT 1 FROM trades t JOIN instruments i ON i.id=t.instrument_id
+                   WHERE t.account_id=? AND json_extract(i.specs,'$.night_start') != '' LIMIT 1""",
+                    (account_id,),
+                ).fetchone()
+                if start and start > date.min and not has_night:
                     sql += " AND t.closed>=?"
                     args.append(max(date.min, start - timedelta(days=1)).isoformat())
                 if end and end < date.max:
@@ -117,10 +127,10 @@ class Reporting:
                     args,
                 ):
                     custom[key][definition] = json.loads(value)
-                query = f"""SELECT t.*,i.code,i.market FROM trades t JOIN instruments i ON t.instrument_id=i.id
+                query = f"""SELECT t.*,i.code,i.market,i.specs FROM trades t JOIN instruments i ON t.instrument_id=i.id
                           WHERE {sql} ORDER BY t.closed,t.id"""
                 for row in rows(conn.execute(query, args)):
-                    day = local_day(row["closed"], zone)
+                    day = campaign_day(row["closed"], zone, json.loads(row["specs"]))
                     if (start and day < start) or (end and day > end):
                         continue
                     key = row["id"]
@@ -147,9 +157,19 @@ class Reporting:
                     }
                     if not matches(candidate, filters):
                         continue
-                    fx = self.store.rate(row["currency"], currency)
-                    for field in ("gross", "net", "fee", "spread", "slippage", "swap", "adjustment"):
-                        result[field] = number(result[field]) * fx
+                    fx = self.store.rate(row["currency"], currency, day, conn=conn)
+                    for field in (
+                        "gross",
+                        "net",
+                        "fee",
+                        "tax",
+                        "commission",
+                        "spread",
+                        "slippage",
+                        "swap",
+                        "adjustment",
+                    ):
+                        result[field] = number(result.get(field, 0)) * fx
                     found.append(
                         {
                             **candidate,
@@ -172,6 +192,61 @@ class Reporting:
         report["问题前五"] = "、".join(f"{tag} ({count})" for tag, count in labels.most_common(5))
         return report
 
+    def daily_snapshot(self, account, day):
+        with self.db.write() as conn:
+            acct = get(conn, "SELECT * FROM accounts WHERE id=?", (account,))
+            zone = ZoneInfo(acct["zone"])
+            if day >= datetime.now(zone).date():
+                raise ValueError("请选择已经结束的自然日")
+            cutoff = utc(datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone))
+            start = utc(datetime.combine(day, time.min, tzinfo=zone))
+            balance = number(acct["initial"])
+            floating = ZERO
+            complete = True
+            for (amount,) in conn.execute(
+                "SELECT amount FROM cash WHERE account_id=? AND timestamp<?", (account, cutoff)
+            ):
+                balance += number(amount)
+            for record in rows(
+                conn.execute(
+                    """SELECT t.* FROM trades t WHERE t.account_id=? AND t.deleted=0
+                    AND EXISTS(SELECT 1 FROM executions e WHERE e.trade_id=t.id AND e.timestamp<?)""",
+                    (account, cutoff),
+                )
+            ):
+                _, all_legs = self.store.details(record["id"], conn)
+                legs = [leg for leg in all_legs if leg["timestamp"] < cutoff]
+                result, events = calculate(legs, record["direction"], record["factor"])
+                for stamp, delta in events:
+                    if delta:
+                        balance += delta * self.store.rate(
+                            record["currency"], acct["currency"], local_day(stamp, zone), conn=conn
+                        )
+                if not result.qty:
+                    continue
+                mark = conn.execute(
+                    """SELECT price FROM mark_history WHERE trade_id=? AND timestamp>=? AND timestamp<?
+                                    ORDER BY timestamp DESC LIMIT 1""",
+                    (record["id"], max(start, legs[-1]["timestamp"]), cutoff),
+                ).fetchone()
+                if not mark:
+                    complete = False
+                    continue
+                floating += unrealized(
+                    result.payload(), mark[0], record["direction"], record["factor"]
+                ) * self.store.rate(record["currency"], acct["currency"], day, conn=conn)
+            values = [
+                account,
+                day.isoformat(),
+                acct["currency"],
+                str(balance),
+                str(floating) if complete else None,
+                str(balance + floating) if complete else None,
+                cutoff,
+            ]
+            conn.execute("INSERT OR REPLACE INTO daily_equity VALUES(?,?,?,?,?,?,?)", values)
+            return balance, floating if complete else None, balance + floating if complete else None
+
     def curves(self, accounts, target=None, start=None, end=None):
         balances = defaultdict(lambda: [ZERO, ZERO])
         initial = ZERO
@@ -180,7 +255,8 @@ class Reporting:
                 acct = get(conn, "SELECT * FROM accounts WHERE id=?", (account_id,))
                 zone = ZoneInfo(acct["zone"])
                 currency = target or acct["currency"]
-                fx = self.store.rate(acct["currency"], currency)
+                basis_day = start or local_day(acct["created"], zone)
+                fx = self.store.rate(acct["currency"], currency, basis_day, conn=conn)
                 initial += number(acct["initial"]) * fx
                 cash = rows(conn.execute("SELECT * FROM cash WHERE account_id=?", (account_id,)))
                 transfers = {
@@ -196,7 +272,11 @@ class Reporting:
                 }
                 for item in cash:
                     if item["transfer"] not in transfers:
-                        balances[local_day(item["timestamp"], zone)][0] += number(item["amount"]) * fx
+                        day = local_day(item["timestamp"], zone)
+                        if end and day > end:
+                            continue
+                        conversion = self.store.rate(acct["currency"], currency, day, conn=conn)
+                        balances[day][0] += number(item["amount"]) * conversion
                 history = rows(
                     conn.execute(
                         """SELECT e.*,t.currency,t.factor,t.direction FROM executions e
@@ -212,9 +292,12 @@ class Reporting:
                 for legs in groups.values():
                     first = legs[0]
                     _, activity = calculate(legs, first["direction"], first["factor"])
-                    conversion = self.store.rate(first["currency"], currency)
                     for timestamp, value in activity:
-                        balances[local_day(timestamp, zone)][1] += value * conversion
+                        day = local_day(timestamp, zone)
+                        if (end and day > end) or not value:
+                            continue
+                        conversion = self.store.rate(first["currency"], currency, day, conn=conn)
+                        balances[day][1] += value * conversion
         money = initial
         pnl = ZERO
         performance = []

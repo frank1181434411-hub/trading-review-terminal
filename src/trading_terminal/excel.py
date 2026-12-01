@@ -129,6 +129,8 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
             "来源",
             "成交编号",
             "成交备注",
+            "税费",
+            "佣金",
             "截图",
             "扩展字段和标签",
             *stage_fields,
@@ -166,7 +168,7 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
                 *base,
                 trade["net"],
                 trade["r"],
-                *[None] * 14,
+                *[None] * 16,
                 json.dumps(ext.values(trade["id"]), ensure_ascii=False),
                 *[trade.get(name) for name in stage_fields],
             ],
@@ -179,7 +181,7 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
             factor = min(1, 170 / thumbnail.width, 91 / thumbnail.height)
             thumbnail.width = int(thumbnail.width * factor)
             thumbnail.height = int(thumbnail.height * factor)
-            sheet.add_image(thumbnail, f"W{image_row}")
+            sheet.add_image(thumbnail, f"Y{image_row}")
             sheet.row_dimensions[image_row].height = 70
             image_row = append(sheet, ["截图", *base, None, None, image["stage"]])
         for leg in legs:
@@ -207,6 +209,8 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
                             "source",
                             "external_id",
                             "notes",
+                            "tax",
+                            "commission",
                         )
                     ],
                 ],

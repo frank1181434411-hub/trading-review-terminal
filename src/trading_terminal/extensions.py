@@ -24,7 +24,16 @@ class Extensions:
             raise ValueError("字段类型或复盘阶段无效")
         if kind == "数值检定":
             validate_rule(0, 0, info.get("operator", "接近"), info.get("tolerance", 0))
-            if info.get("field", "entry") not in {"entry", "exit", "qty", "r", "net", "risk", "opened_qty"}:
+            if info.get("field", "first_entry") not in {
+                "entry",
+                "first_entry",
+                "exit",
+                "qty",
+                "r",
+                "net",
+                "risk",
+                "opened_qty",
+            }:
                 raise ValueError("实际比对字段无效")
         with self.db.write() as conn:
             if key is None:
@@ -81,6 +90,16 @@ class Extensions:
                     raise ValueError("检定输入应包含 target、applicable 及说明")
                 if value.get("target") not in ("", None):
                     number(value["target"])
+                if value.get("field") in {"entry", "first_entry"} and info.get("field", "first_entry") in {
+                    "entry",
+                    "first_entry",
+                }:
+                    info["field"] = value["field"]
+                if value.get("tolerance") not in ("", None):
+                    tolerance = number(value["tolerance"])
+                    if tolerance < 0:
+                        raise ValueError("容差不得为负")
+                    info["tolerance"] = str(tolerance)
                 value = {**value, "rule": info}
             conn.execute(
                 """INSERT INTO trade_values VALUES(?,?,?)
@@ -91,8 +110,10 @@ class Extensions:
     def rule_result(self, record, legs, value):
         result = json.loads(record["result"])
         rule = value["rule"]
-        field = rule.get("field", "entry")
+        field = rule.get("field", "first_entry")
         actual = result.get(field) if legs else None
+        if field == "first_entry" and actual is None:
+            actual = next((leg["price"] for leg in legs if leg["side"] == "open"), None)
         if field == "risk":
             actual = result.get("risk") or record["initial_risk"]
         elif field == "exit" and not any(leg["side"] == "close" for leg in legs):

@@ -1,12 +1,14 @@
 import json
-from datetime import datetime
+
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget
 
+from ..accounting import disposition
 from ..finance import number
-from ..numeric import RISK
+from ..periods import campaign_day
+from ..numeric import MONEY, POSITIVE, RISK
 from .common import Grid, button, combo, confirm, form, message, ribbon
 from .trade_dialog import TradeDialog
 
@@ -23,7 +25,13 @@ class Journal(QWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索品种代码或主单编号")
         self.status = combo(
-            [("全部交易", "active"), ("已清仓", "closed"), ("持仓中", "open"), ("回收站", "deleted")]
+            [
+                ("全部交易", "active"),
+                ("已清仓", "closed"),
+                ("持仓中", "open"),
+                ("未成交", "unfilled"),
+                ("回收站", "deleted"),
+            ]
         )
         self.view = combo(("精简", "完整", "量化", "复盘"))
         self.grid = Grid(
@@ -34,6 +42,7 @@ class Journal(QWidget):
                 "剩余数量",
                 "已实现净盈亏",
                 "清仓日期",
+                "状态",
                 "加权开仓",
                 "初始 R",
                 "手续费",
@@ -83,9 +92,9 @@ class Journal(QWidget):
         for col in range(self.grid.columnCount()):
             self.grid.setColumnHidden(
                 col,
-                (selection == "精简" and col > 5)
-                or (selection == "量化" and col > 10)
-                or (selection == "复盘" and 6 <= col <= 10),
+                (selection == "精简" and col > 8)
+                or (selection == "量化" and col > 11)
+                or (selection == "复盘" and 7 <= col <= 11),
             )
 
     def change(self, direction):
@@ -107,14 +116,11 @@ class Journal(QWidget):
             return self.refresh()
         self.more = len(records) > self.page_size
         result = []
+        zone = self.host.zone()
         for row in records[: self.page_size]:
             value = json.loads(row["result"])
             review = self.store.reviews(row["id"])
-            local = (
-                datetime.fromisoformat(row["closed"]).astimezone(self.host.zone()).date()
-                if row["closed"]
-                else ""
-            )
+            local = campaign_day(row["closed"], zone, json.loads(row["specs"])) if row["closed"] else ""
             result.append(
                 (
                     row["id"],
@@ -123,7 +129,8 @@ class Journal(QWidget):
                     number(value.get("qty", 0)),
                     number(value.get("net", 0)),
                     local,
-                    number(value.get("average", 0)),
+                    disposition(row, value),
+                    number(value["average"]) if value.get("opened") else None,
                     number(value["r"]) if value.get("r") else None,
                     number(value.get("fee", 0)),
                     number(value.get("spread", 0)),
@@ -144,20 +151,44 @@ class Journal(QWidget):
             return
         result = {}
         account_settings = self.host.account_record()
+        currency = account_settings["currency"]
+        instruments.sort(key=lambda item: item["currency"] != currency)
 
         def save(data):
             result["id"] = self.store.trade(
-                account, data["instrument"], data["direction"], data["risk"] or None, data["added"] or None
+                account,
+                data["instrument"],
+                data["direction"],
+                data["risk"] or None,
+                data["added"] or None,
+                disposition=data["disposition"],
+                requested_qty=data["requested_qty"],
+                opening_equity_value=data["opening_equity"],
             )
 
         if form(
             self,
             "新增主交易",
             [
-                ("instrument", "品种", None, [(i["code"] + "  " + i["name"], i["id"]) for i in instruments]),
+                (
+                    "instrument",
+                    "品种",
+                    None,
+                    [
+                        (
+                            f"{i['code']}  {i['name']} · {i['currency']}"
+                            + (" （同币种）" if i["currency"] == currency else ""),
+                            i["id"],
+                        )
+                        for i in instruments
+                    ],
+                ),
                 ("direction", "方向", 1, [("做多", 1), ("做空", -1)]),
                 ("risk", "初始计划风险", account_settings.get("risk", ""), RISK),
                 ("added", "追加风险", "", RISK),
+                ("disposition", "订单状态", "正常", ("正常", "已撤单", "观察未成交")),
+                ("requested_qty", "计划成交数量", "", POSITIVE),
+                ("opening_equity", "开仓账户净值（可选）", "", MONEY),
             ],
             save,
         ):

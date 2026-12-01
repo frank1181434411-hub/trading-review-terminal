@@ -313,7 +313,8 @@ class TradeDialog(QDialog):
         value = self.ext.values(self.key).get(key[0], config.get("default"))
         if row["kind"] == "数值检定":
             value = value or {}
-            actual, outcome = self.ext.rule_result(self.record, self.legs, {**value, "rule": config})
+            rule = value.get("rule", config)
+            actual, outcome = self.ext.rule_result(self.record, self.legs, {**value, "rule": rule})
             fields = [
                 (
                     "target",
@@ -329,6 +330,16 @@ class TradeDialog(QDialog):
                     "long",
                 ),
             ]
+            fields.append(("tolerance", "检定容差", rule.get("tolerance", "0"), NONNEGATIVE))
+            if config.get("field", "first_entry") in {"first_entry", "entry"}:
+                fields.append(
+                    (
+                        "field",
+                        "参考开仓价",
+                        rule.get("field", "first_entry"),
+                        [("首笔开仓价", "first_entry"), ("加权开仓均价", "entry")],
+                    )
+                )
             form(self, row["name"], fields, lambda d: self.ext.assign(self.key, key[0], d))
         elif row["kind"] in {"正确标签", "错误标签"}:
             guarded(self, lambda: self.ext.assign(self.key, key[0], True))
