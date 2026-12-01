@@ -10,6 +10,7 @@ def describe_session(day: date, calendar_id, overrides):
         return "未知"
     try:
         import exchange_calendars
+
         cal = exchange_calendars.get_calendar(calendar_id)
         if cal.is_session(day.isoformat()):
             session = cal.date_to_session(day.isoformat())
@@ -22,5 +23,9 @@ def describe_session(day: date, calendar_id, overrides):
 def archive_path(day):
     monday, sunday = bounds(day, "周")
     first, last = bounds(day, "月")
-    return (str(day.year), day.strftime("%Y-%m"), f"{max(first, monday)} 至 {min(last, sunday)}",
-            day.isoformat())
+    return (
+        str(day.year),
+        day.strftime("%Y-%m"),
+        f"{max(first, monday)} 至 {min(last, sunday)}",
+        day.isoformat(),
+    )

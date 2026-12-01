@@ -10,16 +10,20 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from .extensions import Extensions
+from .finance import execution_slippage
 from .periods import bounds
 from .review_fields import STAGES
 
 
 def append(sheet, values):
-    index = sheet.max_row + 1 if sheet["A1"].value is not None else 1
-    for col, value in enumerate(values, 1):
-        cell = sheet.cell(index, col, float(value) if isinstance(value, Decimal) else value)
+    values = tuple(float(value) if isinstance(value, Decimal) else value for value in values)
+    sheet.append(values)
+    # openpyxl tracks the appended row directly without scanning the sheet.
+    index = sheet._current_row
+    for column, value in enumerate(values, 1):
         if isinstance(value, str):
-            cell.data_type = "s"
+            sheet.cell(index, column).data_type = "s"
+    return index
 
 
 def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, filters=None):
@@ -31,7 +35,7 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
     overview.title = "1_汇总看板与图表"
     append(overview, ["指标", "结果", "平仓日", "累计净盈亏"])
     running = Decimal(0)
-    for index, item in enumerate(totals.items(), 2):
+    for item in totals.items():
         append(overview, item)
     for index, row in enumerate(records, 2):
         running += row["net"]
@@ -40,13 +44,16 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
     if records:
         line = LineChart()
         line.title = "累计净盈亏"
-        line.add_data(Reference(overview, min_col=4, min_row=1, max_row=len(records)+1), titles_from_data=True)
+        line.add_data(
+            Reference(overview, min_col=4, min_row=1, max_row=len(records) + 1), titles_from_data=True
+        )
         overview.add_chart(line, "F2")
         pie = PieChart()
         pie.title = "盈利、亏损与保本笔数"
         pie.add_data(Reference(overview, min_col=2, min_row=3, max_row=5))
         pie.set_categories(Reference(overview, min_col=1, min_row=3, max_row=5))
         overview.add_chart(pie, "F18")
+    account_labels = {a["id"]: a["name"] for a in reporting.store.list("accounts")}
     for i, kind in enumerate(("年", "月", "周", "日"), 2):
         sheet = book.create_sheet(f"{i}_{dict(年='年度', 月='月度', 周='周度', 日='每日')[kind]}汇总")
         append(sheet, ("开始", "结束", *totals.keys(), "账户与手动总结", "备注", "问题", "改进"))
@@ -62,10 +69,11 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
                     (acct, kind),
                 ):
                     from datetime import date
+
                     window = bounds(date.fromisoformat(anchor), kind)
                     if (start and window[1] < start) or (end and window[0] > end):
                         continue
-                    label = next(a["name"] for a in reporting.store.list("accounts") if a["id"] == acct)
+                    label = account_labels[acct]
                     manual[window].append((label, summary, notes, issues, improvement))
         for left, right in sorted(groups.keys() | manual.keys()):
             report = reporting.report(groups[left, right])
@@ -76,29 +84,93 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
             else:
                 left_value = clipped_left.isoformat()
             saved = manual[left, right]
-            append(sheet, (left_value, clipped_right.isoformat(), *report.values(),
-                           *["\n".join(f"{item[0]} {item[j]}" for item in saved) for j in range(1, 5)]))
+            append(
+                sheet,
+                (
+                    left_value,
+                    clipped_right.isoformat(),
+                    *report.values(),
+                    *["\n".join(f"{item[0]} {item[j]}" for item in saved) for j in range(1, 5)],
+                ),
+            )
         if groups and kind == "日":
             chart = BarChart()
             chart.title = "日净盈亏"
             index = list(totals).index("净盈亏") + 3
-            chart.add_data(Reference(sheet, min_col=index, min_row=1, max_row=sheet.max_row),
-                           titles_from_data=True)
+            chart.add_data(
+                Reference(sheet, min_col=index, min_row=1, max_row=sheet.max_row), titles_from_data=True
+            )
             chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=sheet.max_row))
             sheet.add_chart(chart, "AB2")
     sheet = book.create_sheet("6_原始交易明细")
     stage_fields = [field for group in STAGES.values() for field in group]
-    append(sheet, ["行类型", "账户", "主单", "品种", "方向", "清仓日期", "结算币", "净盈亏", "初始 R",
-                   "成交时刻", "开平", "数量", "价格", "手续费", "点差", "滑点", "隔夜", "调整",
-                   "平台盈亏", "来源", "成交编号", "成交备注", "截图", "扩展字段和标签", *stage_fields])
+    append(
+        sheet,
+        [
+            "行类型",
+            "账户",
+            "主单",
+            "品种",
+            "方向",
+            "清仓日期",
+            "结算币",
+            "净盈亏",
+            "初始 R",
+            "成交时刻",
+            "开平",
+            "数量",
+            "价格",
+            "手续费",
+            "点差",
+            "滑点",
+            "隔夜",
+            "调整",
+            "平台盈亏",
+            "来源",
+            "成交编号",
+            "成交备注",
+            "截图",
+            "扩展字段和标签",
+            *stage_fields,
+        ],
+    )
     ext = Extensions(reporting.store)
-    for trade in records:
+    raw_records = list(records)
+    if start is None and end is None and not filters:
+        for account in accounts:
+            offset = 0
+            while page := reporting.store.trades(account, status="open", offset=offset, limit=500):
+                for trade in page:
+                    result = json.loads(trade["result"])
+                    fields = dict.fromkeys(stage_fields)
+                    for stage in reporting.store.reviews(trade["id"]).values():
+                        fields.update(stage)
+                    raw_records.append(
+                        {
+                            **trade,
+                            **fields,
+                            "account": account_labels[account],
+                            "date": None,
+                            "net": None,
+                            "r": result.get("r"),
+                        }
+                    )
+                offset += len(page)
+    for trade in raw_records:
         record, legs = reporting.store.details(trade["id"])
         base = [trade[k] for k in ("account", "id", "code", "direction", "date", "currency")]
-        append(sheet, ["主交易", *base, trade["net"], trade["r"], *[None] * 14,
-                       json.dumps(ext.values(trade["id"]), ensure_ascii=False),
-                       *[trade.get(name) for name in stage_fields]])
-        image_row = sheet.max_row
+        image_row = append(
+            sheet,
+            [
+                "主交易",
+                *base,
+                trade["net"],
+                trade["r"],
+                *[None] * 14,
+                json.dumps(ext.values(trade["id"]), ensure_ascii=False),
+                *[trade.get(name) for name in stage_fields],
+            ],
+        )
         for image in ext.images(record["id"]):
             src = ext.screenshot_dir() / image["filename"]
             if not src.is_file():
@@ -109,12 +181,36 @@ def export_xlsx(path, reporting, accounts, start=None, end=None, currency=None, 
             thumbnail.height = int(thumbnail.height * factor)
             sheet.add_image(thumbnail, f"W{image_row}")
             sheet.row_dimensions[image_row].height = 70
-            image_row += 1
-            append(sheet, ["截图", *base, None, None, image["stage"]])
+            image_row = append(sheet, ["截图", *base, None, None, image["stage"]])
         for leg in legs:
-            append(sheet, ["子成交", *base, None, None, *[leg[k] for k in (
-                "timestamp", "side", "qty", "price", "fee", "spread", "slippage", "swap", "adjustment",
-                "platform_pnl", "source", "external_id", "notes")]])
+            leg = {**leg, "slippage": execution_slippage(leg, record["direction"], record["factor"])}
+            append(
+                sheet,
+                [
+                    "子成交",
+                    *base,
+                    None,
+                    None,
+                    *[
+                        leg[k]
+                        for k in (
+                            "timestamp",
+                            "side",
+                            "qty",
+                            "price",
+                            "fee",
+                            "spread",
+                            "slippage",
+                            "swap",
+                            "adjustment",
+                            "platform_pnl",
+                            "source",
+                            "external_id",
+                            "notes",
+                        )
+                    ],
+                ],
+            )
     for current in book:
         current.freeze_panes = "B2"
         current.auto_filter.ref = current.dimensions

@@ -8,13 +8,25 @@ TIME = "2025-12-31T09:00:00+00:00"
 NEXT = "2026-01-01T10:00:00+00:00"
 
 
-@pytest.mark.parametrize(("direction", "exit_price", "expected"), [
-    (1, 120, 40), (1, 80, -40), (-1, 80, 40), (-1, 120, -40), (1, 100, 0),
-])
+@pytest.mark.parametrize(
+    ("direction", "exit_price", "expected"),
+    [
+        (1, 120, 40),
+        (1, 80, -40),
+        (-1, 80, 40),
+        (-1, 120, -40),
+        (1, 100, 0),
+    ],
+)
 def test_directions(direction, exit_price, expected):
-    result, _ = calculate([{"timestamp": TIME, "side": "open", "price": 100, "qty": 2},
-                           {"timestamp": NEXT, "side": "close", "price": exit_price, "qty": 2}],
-                          direction, 1)
+    result, _ = calculate(
+        [
+            {"timestamp": TIME, "side": "open", "price": 100, "qty": 2},
+            {"timestamp": NEXT, "side": "close", "price": exit_price, "qty": 2},
+        ],
+        direction,
+        1,
+    )
     assert result.net == expected
     assert result.r is None
 
@@ -24,8 +36,16 @@ def test_weighted_cost_and_friction():
         dict(timestamp=TIME, side="open", qty=1, price=100, reference=101, fee=1, spread=2),
         dict(timestamp=TIME, side="open", qty=3, price=120, reference=119, fee=-1, spread=3),
         dict(timestamp=TIME, side="close", qty=2, price=110, reference=111, swap=-2),
-        dict(timestamp=NEXT, side="close", qty=2, price=125, reference=124, manual_slippage=True,
-             slippage=-7, swap=3),
+        dict(
+            timestamp=NEXT,
+            side="close",
+            qty=2,
+            price=125,
+            reference=124,
+            manual_slippage=True,
+            slippage=-7,
+            swap=3,
+        ),
     ]
     result, activity = calculate(legs, 1, 2, 11, 10)
     assert result.average == 115

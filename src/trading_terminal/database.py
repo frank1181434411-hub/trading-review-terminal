@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from pathlib import Path
+import sys
 
 from alembic import command
 from alembic.config import Config
@@ -18,11 +19,13 @@ class Database:
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=10000")
 
-        migrations = Path(__file__).resolve().parents[2] / "migrations"
+        bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        migrations = bundle / "migrations"
         config = Config()
         config.set_main_option("script_location", str(migrations).replace("%", "%%"))
         with self.engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
             config.attributes["connection"] = connection
             command.upgrade(config, "head")
 

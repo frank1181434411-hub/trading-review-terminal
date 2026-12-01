@@ -24,6 +24,28 @@ def bounds(day, kind):
     raise ValueError("周期无效")
 
 
+def matches(candidate, filters):
+    for key, expected in filters.items():
+        if expected in ("", None):
+            continue
+        value = candidate["扩展字段"].get(key[6:]) if key.startswith("field/") else candidate.get(key)
+        if isinstance(value, list):
+            if str(expected).casefold() not in {str(item).casefold() for item in value}:
+                return False
+        elif key in {"执行评分", "direction"}:
+            try:
+                if value in ("", None) or number(value) != number(expected):
+                    return False
+            except ValueError:
+                return False
+        elif key == "code":
+            if str(expected).casefold() not in str(value or "").casefold():
+                return False
+        elif str(value or "").casefold() != str(expected).casefold():
+            return False
+    return True
+
+
 def local_day(timestamp, zone):
     return datetime.fromisoformat(timestamp).astimezone(zone).date()
 
@@ -38,18 +60,30 @@ class Reporting:
         key = (account, kind, start.isoformat())
         if values is None:
             with self.db.read() as conn:
-                found = rows(conn.execute("SELECT * FROM periods WHERE account_id=? AND kind=? AND start=?", key))
+                found = rows(
+                    conn.execute("SELECT * FROM periods WHERE account_id=? AND kind=? AND start=?", key)
+                )
                 return found[0] if found else {}
         with self.db.write() as conn:
-            existing = conn.execute("SELECT archived FROM periods WHERE account_id=? AND kind=? AND start=?",
-                                    key).fetchone()
-            conn.execute("""INSERT OR REPLACE INTO periods VALUES(?,?,?,?,?,?,?,?)""",
-                         (*key, int(values["archived"]), *(values[k] for k in
-                           ("summary", "notes", "issues", "improvement"))))
+            existing = conn.execute(
+                "SELECT archived FROM periods WHERE account_id=? AND kind=? AND start=?", key
+            ).fetchone()
+            conn.execute(
+                """INSERT OR REPLACE INTO periods VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    *key,
+                    int(values["archived"]),
+                    *(values[k] for k in ("summary", "notes", "issues", "improvement")),
+                ),
+            )
         before = bool(existing and existing[0])
         if values["archived"] != before:
-            self.store.emit("period_archived" if values["archived"] else "period_reopened",
-                            account=account, kind=kind, date=start.isoformat())
+            self.store.emit(
+                "period_archived" if values["archived"] else "period_reopened",
+                account=account,
+                kind=kind,
+                date=start.isoformat(),
+            )
 
     def campaign_rows(self, accounts, start=None, end=None, target=None, filters=None):
         filters = filters or {}
@@ -70,12 +104,18 @@ class Reporting:
                     sql += " AND t.closed<?"
                     args.append(min(date.max, end + timedelta(days=2)).isoformat())
                 metadata = defaultdict(dict)
-                for item in conn.execute(f"""SELECT r.trade_id,r.stage,r.fields FROM reviews r
-                             JOIN trades t ON r.trade_id=t.id WHERE {sql}""", args):
+                for item in conn.execute(
+                    f"""SELECT r.trade_id,r.stage,r.fields FROM reviews r
+                             JOIN trades t ON r.trade_id=t.id WHERE {sql}""",
+                    args,
+                ):
                     metadata[item[0]].update(json.loads(item[2]))
                 custom = defaultdict(dict)
-                for key, definition, value in conn.execute(f"""SELECT v.trade_id,v.definition_id,v.value
-                         FROM trade_values v JOIN trades t ON t.id=v.trade_id WHERE {sql}""", args):
+                for key, definition, value in conn.execute(
+                    f"""SELECT v.trade_id,v.definition_id,v.value
+                         FROM trade_values v JOIN trades t ON t.id=v.trade_id WHERE {sql}""",
+                    args,
+                ):
                     custom[key][definition] = json.loads(value)
                 query = f"""SELECT t.*,i.code,i.market FROM trades t JOIN instruments i ON t.instrument_id=i.id
                           WHERE {sql} ORDER BY t.closed,t.id"""
@@ -97,16 +137,29 @@ class Reporting:
                             labels[d["kind"]].append(d["name"])
                         elif d["kind"] == "字段":
                             fields[d["name"]] = value
-                    candidate = {**row, **metadata[key], **fields, "错误标签": labels["错误标签"],
-                                 "正确标签": labels["正确标签"], "检定": logical}
-                    if not all(str(value).casefold() in str(candidate.get(k, "")).casefold()
-                               for k, value in filters.items() if value not in ("", None)):
+                    candidate = {
+                        **row,
+                        **metadata[key],
+                        "扩展字段": fields,
+                        "错误标签": labels["错误标签"],
+                        "正确标签": labels["正确标签"],
+                        "检定": logical,
+                    }
+                    if not matches(candidate, filters):
                         continue
                     fx = self.store.rate(row["currency"], currency)
                     for field in ("gross", "net", "fee", "spread", "slippage", "swap", "adjustment"):
                         result[field] = number(result[field]) * fx
-                    found.append({**candidate, **result, "date": day, "account": account["name"],
-                                  "closed": row["closed"], "currency": currency})
+                    found.append(
+                        {
+                            **candidate,
+                            **result,
+                            "date": day,
+                            "account": account["name"],
+                            "closed": row["closed"],
+                            "currency": currency,
+                        }
+                    )
         return sorted(found, key=lambda r: (r["closed"], r["id"]))
 
     def report(self, campaigns):
@@ -130,16 +183,28 @@ class Reporting:
                 fx = self.store.rate(acct["currency"], currency)
                 initial += number(acct["initial"]) * fx
                 cash = rows(conn.execute("SELECT * FROM cash WHERE account_id=?", (account_id,)))
-                transfers = {item["transfer"] for item in cash if item["transfer"] and
-                             conn.execute("SELECT 1 FROM cash WHERE transfer=? AND account_id IN (" +
-                                          ",".join("?" for _ in accounts) + ") AND account_id<>?",
-                                          (item["transfer"], *accounts, account_id)).fetchone()}
+                transfers = {
+                    item["transfer"]
+                    for item in cash
+                    if item["transfer"]
+                    and conn.execute(
+                        "SELECT 1 FROM cash WHERE transfer=? AND account_id IN ("
+                        + ",".join("?" for _ in accounts)
+                        + ") AND account_id<>?",
+                        (item["transfer"], *accounts, account_id),
+                    ).fetchone()
+                }
                 for item in cash:
                     if item["transfer"] not in transfers:
                         balances[local_day(item["timestamp"], zone)][0] += number(item["amount"]) * fx
-                history = rows(conn.execute("""SELECT e.*,t.currency,t.factor,t.direction FROM executions e
+                history = rows(
+                    conn.execute(
+                        """SELECT e.*,t.currency,t.factor,t.direction FROM executions e
                      JOIN trades t ON e.trade_id=t.id WHERE t.account_id=? AND t.deleted=0
-                     ORDER BY e.trade_id,e.timestamp,e.id""", (account_id,)))
+                     ORDER BY e.trade_id,e.timestamp,e.id""",
+                        (account_id,),
+                    )
+                )
                 groups = defaultdict(list)
                 for leg in history:
                     leg["manual_slippage"] = leg["execution_type"].endswith("|手动滑点")
@@ -169,4 +234,9 @@ class Reporting:
             performance.append((day, money, pnl))
         if not performance:
             beginning = money
-        return beginning, performance, drawdown([beginning, *(row[1] for row in performance)]), sharpe(returns)
+        return (
+            beginning,
+            performance,
+            drawdown([beginning, *(row[1] for row in performance)]),
+            sharpe(returns),
+        )

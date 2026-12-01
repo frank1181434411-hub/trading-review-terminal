@@ -2,21 +2,12 @@ import json
 
 import pytest
 
-from trading_terminal.database import Database
+
 from trading_terminal.extensions import Extensions
-from trading_terminal.store import Store
+
 
 TIME = "2025-12-31T15:59:00+00:00"
 NEXT = "2025-12-31T16:01:00+00:00"
-
-
-@pytest.fixture
-def ledger(tmp_path):
-    store = Store(Database(tmp_path / "trades.sqlite3"), tmp_path)
-    account = store.account("主账户", "模拟", 1000, "CNY", "Asia/Shanghai")
-    other = store.account("备账户", "实盘", 2000, "USD", "America/New_York")
-    asset = store.instrument("TEST", "测试", "期货", "CNY", 10)
-    return store, account, other, asset
 
 
 def test_trade_edit_delete_and_rules(ledger):

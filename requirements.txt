@@ -11,3 +11,4 @@ pytest-qt==4.5.0
 ruff==0.14.10
 pyinstaller==6.17.0
 keyring==25.7.0
+exchange-calendars==4.13.4

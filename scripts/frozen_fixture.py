@@ -1,0 +1,153 @@
+from pathlib import Path
+import json
+import traceback
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialogButtonBox,
+    QFileDialog,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+)
+from openpyxl import load_workbook
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def click(widget, text):
+    button = next(b for b in widget.findChildren(QPushButton) if b.isVisible() and b.text() == text)
+    button.click()
+
+
+def handle_error(action):
+    def run():
+        try:
+            action()
+        except Exception:
+            (ROOT / "verify-error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            QApplication.exit(7)
+
+    return run
+
+
+def delayed(action, ms=60):
+    QTimer.singleShot(ms, handle_error(action))
+
+
+def fill(values):
+    dialog = QApplication.activeModalWidget()
+    for k, v in values.items():
+        field = dialog.fields[k]
+        if isinstance(field, QPlainTextEdit):
+            field.setPlainText(v)
+        else:
+            field.setText(v)
+    dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+
+
+def select(window, name):
+    for row in range(window.nav.count()):
+        if window.nav.item(row).text() == name:
+            window.nav.setCurrentRow(row)
+            return window.stacked.currentWidget()
+    raise AssertionError(name)
+
+
+def first(window):
+    window.to_settings()
+    delayed(lambda: fill({"name": "EXE test", "initial": "1000"}))
+    click(window.settings, "新增")
+    assert window.account_record()["name"] == "EXE test"
+    window.store.instrument("QA", "QA", "股票", "CNY", 1)
+    select(window, "交易记录")
+
+    def detail():
+        dialog = QApplication.activeModalWidget()
+        delayed(lambda: fill({"timestamp": "2026-04-22T09:00:00+08:00", "price": "100"}))
+        click(dialog, "新增成交")
+        delayed(lambda: fill({"timestamp": "2026-04-22T10:00:00+08:00", "price": "112"}))
+        click(dialog, "新增成交")
+        assert dialog.executions.rowCount() == 2
+        dialog.accept()
+
+    def new_trade():
+        fill({"risk": "4"})
+        delayed(detail)
+
+    delayed(new_trade)
+    click(window.journal, "新增主交易")
+    assert window.journal.grid.rowCount() == 1
+    mods = select(window, "MOD 管理")
+    for row in range(mods.grid.rowCount()):
+        if mods.grid.item(row, 1).value == "交易计划覆盖率":
+            mods.grid.selectRow(row)
+            break
+
+    def approve():
+        box = QApplication.activeModalWidget()
+        box.button(QMessageBox.StandardButton.Yes).click()
+
+    delayed(approve)
+    click(mods, "启用 / 禁用")
+    assert any(item["enabled"] for item in mods.entries if item.get("id") == "example_mod")
+    assert not window.plugins.registered("metric")
+    (ROOT / "first.json").write_text(
+        json.dumps({"account": window.account(), "campaign": 1, "external_plugin_enabled": True}),
+        encoding="utf-8",
+    )
+    window.close()
+
+
+def second(window):
+    assert window.account_record()["name"] == "EXE test"
+    record = window.store.trades(window.account())[0]
+    assert json.loads(record["result"])["net"] == "12"
+    select(window, "计划覆盖率")
+    select(window, "总览看板")
+    assert any(
+        window.dashboard.metrics.item(i, 0).value == "交易计划覆盖率"
+        for i in range(window.dashboard.metrics.rowCount())
+    )
+    io = select(window, "数据导入导出")
+    path = ROOT / "frozen_report.xlsx"
+    original = QFileDialog.getSaveFileName
+    QFileDialog.getSaveFileName = lambda *args, **kwargs: (str(path), "*.xlsx")
+    try:
+        click(io, "导出当前看板筛选")
+    finally:
+        QFileDialog.getSaveFileName = original
+
+    def verify_export():
+        box = QApplication.activeModalWidget()
+        if not isinstance(box, QMessageBox):
+            delayed(verify_export)
+            return
+        assert box.windowTitle() == "导出完成", box.text()
+        book = load_workbook(path, read_only=True)
+        assert len(book.worksheets) == 6 and book.worksheets[-1]["H2"].value == 12
+        book.close()
+        box.accept()
+        (ROOT / "second.json").write_text(
+            json.dumps(
+                {
+                    "persisted_net": 12,
+                    "workbook_sheets": 6,
+                    "external_page_and_metric": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        delayed(window.close)
+
+    delayed(verify_export)
+
+
+def run():
+    window = next(w for w in QApplication.topLevelWidgets() if hasattr(w, "journal"))
+    (second if (ROOT / "first.json").exists() else first)(window)
+
+
+def register(api):
+    api.subscribe_event("application_started", lambda data: delayed(run, 300))

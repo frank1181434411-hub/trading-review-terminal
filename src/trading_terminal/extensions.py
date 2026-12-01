@@ -20,9 +20,7 @@ class Extensions:
     def define(self, kind, name, info, active=True, key=None):
         if kind not in DEFINITION_TYPES or not name.strip() or not isinstance(info, dict):
             raise ValueError("定义类别、名称或配置无效")
-        if kind == "字段" and (
-            info.get("type") not in FIELD_TYPES or info.get("stage") not in range(1, 5)
-        ):
+        if kind == "字段" and (info.get("type") not in FIELD_TYPES or info.get("stage") not in range(1, 5)):
             raise ValueError("字段类型或复盘阶段无效")
         if kind == "数值检定":
             validate_rule(0, 0, info.get("operator", "接近"), info.get("tolerance", 0))
@@ -30,24 +28,32 @@ class Extensions:
                 raise ValueError("实际比对字段无效")
         with self.db.write() as conn:
             if key is None:
-                return conn.execute("INSERT INTO definitions VALUES(NULL,?,?,?,?)",
-                                    (kind, name, int(active), packed(info))).lastrowid
-            conn.execute("UPDATE definitions SET name=?,active=?,config=? WHERE id=? AND kind=?",
-                         (name, int(active), packed(info), key))
+                return conn.execute(
+                    "INSERT INTO definitions VALUES(NULL,?,?,?,?)", (kind, name, int(active), packed(info))
+                ).lastrowid
+            conn.execute(
+                "UPDATE definitions SET name=?,active=?,config=? WHERE id=? AND kind=?",
+                (name, int(active), packed(info), key),
+            )
             return key
 
     def values(self, trade):
         with self.db.read() as conn:
-            return {key: json.loads(value) for key, value in
-                    conn.execute("SELECT definition_id,value FROM trade_values WHERE trade_id=?", (trade,))}
+            return {
+                key: json.loads(value)
+                for key, value in conn.execute(
+                    "SELECT definition_id,value FROM trade_values WHERE trade_id=?", (trade,)
+                )
+            }
 
     def assign(self, trade, definition, value):
         with self.db.write() as conn:
             row = get(conn, "SELECT * FROM definitions WHERE id=?", (definition,))
             info = json.loads(row["config"])
             if value is None:
-                conn.execute("DELETE FROM trade_values WHERE trade_id=? AND definition_id=?",
-                             (trade, definition))
+                conn.execute(
+                    "DELETE FROM trade_values WHERE trade_id=? AND definition_id=?", (trade, definition)
+                )
                 return
             if not row["active"]:
                 raise ValueError("此定义已停用")
@@ -76,9 +82,11 @@ class Extensions:
                 if value.get("target") not in ("", None):
                     number(value["target"])
                 value = {**value, "rule": info}
-            conn.execute("""INSERT INTO trade_values VALUES(?,?,?)
+            conn.execute(
+                """INSERT INTO trade_values VALUES(?,?,?)
                 ON CONFLICT(trade_id,definition_id) DO UPDATE SET value=excluded.value""",
-                         (trade, definition, packed(value)))
+                (trade, definition, packed(value)),
+            )
 
     def rule_result(self, record, legs, value):
         result = json.loads(record["result"])
@@ -86,13 +94,42 @@ class Extensions:
         field = rule.get("field", "entry")
         actual = result.get(field) if legs else None
         if field == "risk":
-            actual = record["initial_risk"]
+            actual = result.get("risk") or record["initial_risk"]
         elif field == "exit" and not any(leg["side"] == "close" for leg in legs):
             actual = None
         elif field == "opened_qty" and legs:
             actual = sum(number(leg["qty"]) for leg in legs if leg["side"] == "open")
-        outcome = validate_rule(actual, value.get("target", rule.get("target")), rule.get("operator", "接近"),
-                                rule.get("tolerance", 0), record["direction"], value.get("applicable", True))
+        rule_name = rule.get("plugin")
+        if rule_name:
+            registry = getattr(self.store, "extensions", None)
+            validators = dict(registry.registered("validator")) if registry else {}
+            validator = validators.get(rule_name)
+            if not validator:
+                return actual, "数据不足"
+            if not value.get("applicable", True):
+                return actual, "不适用"
+            target = value.get("target", rule.get("target"))
+            if actual in (None, "") or target in (None, ""):
+                return actual, "数据不足"
+            try:
+                outcome = validator(
+                    number(actual), number(target), number(rule.get("tolerance", 0)), record["direction"]
+                )
+                if outcome in {"一致", "矛盾", "数据不足", "不适用"}:
+                    return actual, outcome
+            except Exception:
+                import logging
+
+                logging.exception("MOD validator %s", rule_name)
+            return actual, "数据不足"
+        outcome = validate_rule(
+            actual,
+            value.get("target", rule.get("target")),
+            rule.get("operator", "接近"),
+            rule.get("tolerance", 0),
+            record["direction"],
+            value.get("applicable", True),
+        )
         return actual, outcome
 
     def screenshot_dir(self):
@@ -107,8 +144,9 @@ class Extensions:
             with Image.open(path) as image:
                 image.convert("RGBA").save(dest)
             with self.db.write() as conn:
-                return conn.execute("INSERT INTO screenshots VALUES(NULL,?,?,?)",
-                                    (trade, stage, name)).lastrowid
+                return conn.execute(
+                    "INSERT INTO screenshots VALUES(NULL,?,?,?)", (trade, stage, name)
+                ).lastrowid
         except BaseException:
             dest.unlink(missing_ok=True)
             raise

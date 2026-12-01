@@ -14,6 +14,7 @@ def main():
     args = parser.parse_args()
 
     from trading_terminal.ui.app import run
+
     return run(args)
 
 

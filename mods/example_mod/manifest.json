@@ -1,0 +1,12 @@
+{
+  "id": "example_mod",
+  "name": "交易计划覆盖率",
+  "version": "1.0.0",
+  "description": "统计已关闭交易的有效初始风险录入比例",
+  "author": "Trading Review Terminal",
+  "entrypoint": "main.py",
+  "api_version": "1.0",
+  "min_app_version": "1.0.0",
+  "dependencies": [],
+  "permissions": []
+}

@@ -1,0 +1,389 @@
+from collections import Counter, defaultdict
+from datetime import date
+from decimal import Decimal
+
+import pyqtgraph as pg
+from PySide6.QtCore import QDate, Qt
+from PySide6.QtWidgets import QDateEdit, QLabel, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+
+from ..calendars import archive_path, describe_session
+from ..finance import ZERO, ratio
+from ..periods import bounds
+from .common import Grid, button, combo, confirm, form, ribbon, show
+
+VIEWS = (
+    "累计交易盈亏",
+    "账户资金",
+    "资金回撤",
+    "日盈亏",
+    "周盈亏",
+    "月盈亏",
+    "年盈亏",
+    "胜率走势",
+    "盈亏分布",
+    "R 倍数分布",
+    "高频问题",
+    "多空对比",
+    "策略对比",
+    "品种对比",
+    "评级分布",
+    "逻辑一致率",
+    "盈亏日历",
+)
+
+
+def qdate(value):
+    return QDate(value.year, value.month, value.day)
+
+
+class Analytics(QWidget):
+    def __init__(self, host, period=None, attribution=False):
+        super().__init__()
+        self.host, self.period, self.attribution = host, period, attribution
+        self.filters = {}
+        self.target = None
+        self.included = None
+        self.data = []
+        self.curve = []
+        self.chart = pg.PlotWidget()
+        self.chart.showGrid(x=False, y=True, alpha=0.16)
+        self.chart.setMinimumHeight(260)
+        self.view = combo([*VIEWS, *[(name, ("mod", name)) for name, _ in host.plugins.registered("chart")]])
+        self.metrics = Grid(("指标", "数值"))
+        self.metrics.setColumnWidth(0, 170)
+        self.heading = QLabel()
+        self.heading.setWordWrap(True)
+        self.day = QDateEdit(qdate(date.today()))
+        self.day.setCalendarPopup(True)
+        self.day.setDisplayFormat("yyyy-MM-dd")
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.heading)
+        if period:
+            self.tree = QTreeWidget()
+            self.tree.setHeaderLabels(["年 / 月 / 周片段 / 日 / 交易 / 成交"])
+            self.tree.itemActivated.connect(self.go_to_day)
+            self.tree.itemExpanded.connect(self.load_legs)
+            layout.addLayout(
+                ribbon(
+                    self.day, button("编辑总结 / 归档", self.edit_period), button("进入下一日", self.next_day)
+                )
+            )
+        else:
+            layout.addLayout(
+                ribbon(
+                    button("日期 / 账户", self.scope),
+                    button("维度筛选", self.filter),
+                    button("清除筛选", self.clear_filters),
+                    self.view,
+                )
+            )
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(self.metrics)
+        split.addWidget(self.tree if period else self.chart)
+        split.setSizes([320, 790])
+        layout.addWidget(split)
+        self.day.dateChanged.connect(lambda _: self.refresh())
+        self.view.currentIndexChanged.connect(lambda _: self.plot())
+        self.start = self.end = None
+
+    def scope(self):
+        accounts = self.host.store.list("accounts")
+        selection = ", ".join(str(i) for i in self.included or [])
+        fields = [
+            ("start", "开始日期 YYYY-MM-DD", self.start),
+            ("end", "结束日期 YYYY-MM-DD", self.end),
+            ("accounts", "联合账户编号（逗号分隔，留空使用当前账户）", selection),
+            ("target", "联合结算币（如 CNY）", self.target),
+            ("reference", "本机账户编号", ", ".join(f"{a['id']} {a['name']}" for a in accounts)),
+        ]
+
+        def save(data):
+            left = date.fromisoformat(data["start"]) if data["start"] else None
+            right = date.fromisoformat(data["end"]) if data["end"] else None
+            keys = list(dict.fromkeys(int(v) for v in data["accounts"].split(",") if v.strip()))
+            target = data["target"].upper() or None
+            if left and right and left > right:
+                raise ValueError("开始日期应早于结束日期")
+            if any(i not in {a["id"] for a in accounts} for i in keys) or (len(keys) > 1 and not target):
+                raise ValueError("账户编号无效，或联合分析缺少统一结算币")
+            self.start, self.end, self.target, self.included = left, right, target, keys
+
+        if form(self, "统计范围", fields, save):
+            self.refresh()
+
+    def filter(self):
+        fields = (
+            ("code", "品种"),
+            ("direction", "方向（1 多 / -1 空）"),
+            ("market", "市场"),
+            *[
+                (name, name)
+                for name in ("策略名称", "交易时段", "事前评级", "事后评级", "执行评分", "错误标签", "检定")
+            ],
+        )
+        fields += tuple(
+            ("field/" + row["name"], row["name"])
+            for row in self.host.store.list("definitions")
+            if row["kind"] == "字段"
+        )
+        if form(
+            self,
+            "维度筛选",
+            [(key, label, self.filters.get(key)) for key, label in fields],
+            lambda result: setattr(self, "filters", {k: v for k, v in result.items() if v}),
+        ):
+            self.refresh()
+
+    def clear_filters(self):
+        self.filters = {}
+        self.refresh()
+
+    def selected_scope(self):
+        account = self.host.account()
+        accounts = self.included or ([account] if account else [])
+        start, end = self.start, self.end
+        if self.period:
+            start, end = bounds(self.day.date().toPython(), self.period)
+        return accounts, start, end, self.target, self.filters
+
+    def refresh(self):
+        accounts, start, end, target, filters = self.selected_scope()
+        self.data = []
+        self.curve = []
+        self.metrics.fill([])
+        self.heading.setText("请先创建账户并登记交易。")
+        if not accounts:
+            self.plot() if not self.period else self.tree.clear()
+            return
+        try:
+            report = self.host.reporting
+            self.data = report.campaign_rows(accounts, start, end, target, filters)
+            metrics = report.report(self.data)
+            beginning, self.curve, (amount, fraction), sharpe = report.curves(accounts, target, start, end)
+            self.beginning = beginning
+            metrics["资金余额"] = self.curve[-1][1] if self.curve else beginning
+            metrics["已实现交易收益率"] = ratio(self.curve[-1][2] if self.curve else ZERO, beginning)
+            metrics["资金余额最大回撤"] = amount
+            metrics["资金余额回撤率"] = fraction
+            metrics["夏普（有活动日）"] = sharpe
+        except ValueError as exc:
+            self.heading.setText(str(exc))
+            self.plot() if not self.period else self.tree.clear()
+            return
+        for name, metric, context in self.host.plugins.analysis_handlers("metric", self.data):
+            try:
+                metrics[name] = metric(context)
+            except Exception:
+                metrics[name] = "计算失败"
+        currency = target or self.host.account_record().get("currency", "")
+        status = f"结算币 {currency}    ·    已关闭交易 {len(self.data)} 笔"
+        if self.period:
+            saved = self.host.reporting.period(accounts[0], self.period, self.day.date().toPython())
+            status = f"{start} 至 {end}    ·    " + status
+            if self.period == "日":
+                settings = self.host.store.setting("calendar", {})
+                status += "    ·    " + describe_session(
+                    start, settings.get("id"), settings.get("overrides", {})
+                )
+            if saved:
+                status += f"    ·    {'已归档' if saved['archived'] else '可编辑'}\n{saved['summary']}"
+            self.archive_tree()
+        else:
+            if filters:
+                status += "    ·    已应用维度筛选（资金曲线按完整账户）"
+            if not self.data:
+                status += "    ·    当前范围暂无已关闭交易"
+            self.plot()
+        percentage = {"胜率", "亏损率", "保本率", "逻辑一致率", "资金余额回撤率", "已实现交易收益率"}
+        self.metrics.fill(
+            [
+                (name, f"{value:.2%}" if value is not None and name in percentage else value)
+                for name, value in metrics.items()
+            ],
+            sort=False,
+        )
+        self.host.store.emit("statistics_updated", accounts=accounts, count=len(self.data))
+
+    def archive_tree(self):
+        self.tree.clear()
+        nodes = {(): self.tree.invisibleRootItem()}
+        for row in self.data:
+            path = tuple(archive_path(row["date"]))
+            for size in range(1, 5):
+                prefix = path[:size]
+                if prefix not in nodes:
+                    node = QTreeWidgetItem(nodes[prefix[:-1]], [prefix[-1]])
+                    nodes[prefix] = node
+                    if size == 4:
+                        node.setData(0, Qt.ItemDataRole.UserRole, row["date"].isoformat())
+            trade = QTreeWidgetItem(nodes[path], [f"#{row['id']} · {row['code']} · {show(row['net'])}"])
+            trade.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+            trade.setData(0, Qt.ItemDataRole.UserRole + 1, row["id"])
+
+    def load_legs(self, item):
+        trade = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if trade and item.childCount() == 0:
+            _, legs = self.host.store.details(trade)
+            for leg in legs:
+                QTreeWidgetItem(item, [f"{leg['timestamp']}  {leg['side']}  {leg['qty']} @ {leg['price']}"])
+
+    def go_to_day(self, item):
+        day = item.data(0, Qt.ItemDataRole.UserRole)
+        if day:
+            self.day.setDate(qdate(date.fromisoformat(day)))
+        key = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if key:
+            from .trade_dialog import TradeDialog
+
+            TradeDialog(self.host.journal, key).exec()
+            self.refresh()
+
+    def edit_period(self):
+        account = self.host.account()
+        if not account:
+            return
+        day = self.day.date().toPython()
+        old = self.host.reporting.period(account, self.period, day)
+        if old.get("archived") and not confirm(self, "更改归档周期", "继续编辑已归档的复盘？"):
+            return
+        choices = self.host.plugins.registered("period_template")
+        if choices and not old:
+            select = {}
+            if form(
+                self,
+                "周期总结模板",
+                [("name", "模板", None, [("空白", None), *[(name, name) for name, _ in choices]])],
+                select.update,
+            ) and select.get("name"):
+                old = {**dict(choices)[select["name"]]}
+        fields = [
+            (key, label, old.get(key), "long")
+            for key, label in (
+                ("summary", "总结"),
+                ("notes", "备注"),
+                ("issues", "问题"),
+                ("improvement", "改进计划"),
+            )
+        ]
+        fields.append(("archived", "标记为已归档", bool(old.get("archived")), "bool"))
+        if form(
+            self,
+            "周期复盘",
+            fields,
+            lambda values: self.host.reporting.period(account, self.period, day, values),
+        ):
+            self.refresh()
+
+    def next_day(self):
+        self.day.setDate(self.day.date().addDays(1))
+
+    def plot(self):
+        label = self.view.currentText()
+        self.chart.clear()
+        self.chart.setBackground("#ffffff" if self.host.light else "#151e2e")
+        self.chart.setTitle(label, color="#31476a" if self.host.light else "#b8c9e7", size="12pt")
+        self.chart.getAxis("bottom").setTicks(None)
+        self.chart.getAxis("left").setTicks(None)
+        view = self.view.currentData()
+        if isinstance(view, tuple):
+            from .common import guarded
+
+            for name, renderer, context in self.host.plugins.analysis_handlers("chart", self.data):
+                if name == view[1]:
+                    guarded(self, lambda: renderer(self.chart, context))
+                    break
+            return
+        if label in {"账户资金", "累计交易盈亏", "资金回撤"}:
+            peak = getattr(self, "beginning", ZERO)
+            values = []
+            for day, money, pnl in self.curve:
+                peak = max(peak, money)
+                values.append(
+                    (
+                        day.isoformat(),
+                        money if label == "账户资金" else pnl if label == "累计交易盈亏" else money - peak,
+                    )
+                )
+            self.series(values)
+            return
+        if not self.data:
+            return
+        buckets = defaultdict(list)
+        if label in {"盈亏分布", "R 倍数分布"}:
+            import numpy as np
+
+            field = "net" if label == "盈亏分布" else "r"
+            numbers = [float(r[field]) for r in self.data if r[field] is not None]
+            if numbers:
+                hist, edges = np.histogram(numbers, bins="auto")
+                self.series([(f"{edge:.3g}", count) for edge, count in zip(edges, hist)], bars=True)
+            return
+        if label in {"高频问题", "评级分布", "逻辑一致率"}:
+            if label == "高频问题":
+                counts = Counter(tag for r in self.data for tag in r["错误标签"]).most_common(5)
+            elif label == "评级分布":
+                counts = sorted(Counter(r.get("事后评级", "未评级") for r in self.data).items())
+            else:
+                counts = sorted(Counter(value for r in self.data for value in r["检定"]).items())
+            self.series(counts, bars=True)
+            return
+        for row in self.data:
+            if label[0] in "日周月年" or label in {"胜率走势", "盈亏日历"}:
+                kind = label[0] if label[0] in "日周月年" else "日"
+                key = bounds(row["date"], kind)[0].isoformat()
+            elif label == "多空对比":
+                key = "做多" if row["direction"] == 1 else "做空"
+            else:
+                key = row.get("策略名称", "未分类") if label == "策略对比" else row["code"]
+            buckets[key].append(row["net"])
+        if label == "盈亏日历":
+            limit = max((abs(sum(values)) for values in buckets.values()), default=Decimal(1)) or Decimal(1)
+            first = date.fromisoformat(min(buckets))
+            monday = bounds(first, "周")[0]
+            points = []
+            for key, values in sorted(buckets.items()):
+                day = date.fromisoformat(key)
+                net = sum(values)
+                pos = ((day - monday).days // 7, 6 - day.weekday())
+                color = self.host.pnl_color(net)
+                points.append(
+                    dict(
+                        pos=pos,
+                        brush=pg.mkBrush(color),
+                        size=9 + 12 * float(abs(net) / limit),
+                        data=f"{key} · {show(net)}",
+                    )
+                )
+            scatter = pg.ScatterPlotItem(points, hoverable=True, tip=lambda x, y, data: data)
+            self.chart.addItem(scatter)
+            self.chart.getAxis("left").setTicks(
+                [[(6 - i, "周" + day) for i, day in enumerate("一二三四五六日")]]
+            )
+            return
+        rates = label == "胜率走势"
+        self.series(
+            [
+                (key, sum(v > 0 for v in values) / len(values) if rates else sum(values))
+                for key, values in sorted(buckets.items())
+            ],
+            bars=not rates,
+        )
+
+    def series(self, pairs, bars=False):
+        self.chart.getAxis("left").setTicks(None)
+        if not pairs:
+            return
+        step = max(1, (len(pairs) + 7) // 8)
+        self.chart.getAxis("bottom").setTicks(
+            [[(i, str(label)) for i, (label, _) in enumerate(pairs) if i % step == 0]]
+        )
+        xs = list(range(len(pairs)))
+        ys = [float(value) for _, value in pairs]
+        if bars:
+            self.chart.addItem(
+                pg.BarGraphItem(
+                    x=xs, height=ys, width=0.62, brushes=[pg.mkBrush(self.host.pnl_color(v)) for v in ys]
+                )
+            )
+        else:
+            self.chart.plot(xs, ys, pen=pg.mkPen("#5895ed", width=2), symbol="o" if len(xs) < 30 else None)
