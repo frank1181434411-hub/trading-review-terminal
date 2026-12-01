@@ -19,7 +19,7 @@ from ..extensions import Extensions
 from ..finance import calculate, execution_slippage, number, unrealized
 from ..review_fields import STAGES
 from ..numeric import DecimalField, MONEY, NONNEGATIVE, POSITIVE, REQUIRED_POSITIVE, RISK, SCORE
-from ..store import now
+from ..timebase import as_utc, in_zone, known_legacy_ms, utc, utc_ms
 from ..reports_import import aware_local
 from .controls import PriceField
 from .common import Form, Grid, button, combo, confirm, form, guarded, message, ribbon, show
@@ -109,20 +109,28 @@ class TradeDialog(QDialog):
     def refresh(self):
         self.record, self.legs = self.store.details(self.key)
         value = json.loads(self.record["result"])
-        reconstructed, _ = calculate(self.legs, self.record["direction"], self.record["factor"])
+        unknown_times = any(known_legacy_ms(leg["timestamp"]) is None for leg in self.legs)
+        reconstructed = (
+            None
+            if unknown_times
+            else calculate(self.legs, self.record["direction"], self.record["factor"])[0]
+        )
         closing = [leg for leg in self.legs if leg["side"] == "close"]
         platform = [number(leg["platform_pnl"]) for leg in closing if leg["platform_pnl"] is not None]
         discrepancy = ""
-        if platform:
+        if platform and reconstructed is not None:
             if len(platform) == len(closing):
                 discrepancy = f"    平台原始盈亏差额 {show(sum(platform) - reconstructed.gross)}"
             else:
                 discrepancy = "    平台原始盈亏覆盖不完整"
-        self.mark_button.setEnabled(bool(number(value.get("qty", 0))) and not self.record["deleted"])
+        self.mark_button.setEnabled(
+            bool(number(value.get("qty", 0))) and not self.record["deleted"] and not unknown_times
+        )
         mark = self.store.mark(self.key)
         valuation = ""
         if self.mark_button.isEnabled():
-            usable = mark and mark["timestamp"] >= self.legs[-1]["timestamp"]
+            mark_us = known_legacy_ms(mark["timestamp"]) if mark else None
+            usable = mark_us is not None and mark_us >= utc_ms(self.legs[-1]["timestamp"])
             floating = (
                 unrealized(value, mark["price"], self.record["direction"], self.record["factor"])
                 if usable
@@ -133,6 +141,8 @@ class TradeDialog(QDialog):
                 if usable
                 else "\n未设置成交后有效标价"
             )
+        if unknown_times:
+            valuation += "\n历史成交时区未确认，已有汇总为历史缓存。编辑对应成交可更正时间。"
         self.summary.setText(
             f"持仓 {value.get('qty', '0')}    毛盈亏 {value.get('gross', '0')}    "
             f"净盈亏 {value.get('net', '0')} {self.record['currency']}    "
@@ -145,7 +155,9 @@ class TradeDialog(QDialog):
             [
                 (
                     leg["id"],
-                    datetime.fromisoformat(leg["timestamp"]).astimezone(zone).isoformat(),
+                    in_zone(leg["timestamp"], zone).isoformat()
+                    if known_legacy_ms(leg["timestamp"]) is not None
+                    else f"{leg['timestamp']}（时区未确认）",
                     leg["execution_type"],
                     *[leg[k] for k in ("qty", "price", "fee", "spread")],
                     execution_slippage(leg, self.record["direction"], self.record["factor"]),
@@ -194,11 +206,13 @@ class TradeDialog(QDialog):
         )
         specs = json.loads(asset["specs"])
         exchange = ZoneInfo(specs["zone"]) if specs.get("zone") else zone
-        source_time = datetime.fromisoformat(leg.get("timestamp") or now())
+        old_stamp = leg.get("timestamp")
+        unconfirmed = old_stamp is not None and known_legacy_ms(old_stamp) is None
+        source_time = self.host.clock_source.utcnow() if unconfirmed or not old_stamp else as_utc(old_stamp)
         if key is None and self.entry_day:
             source_time = (
-                datetime.fromisoformat(self.legs[-1]["timestamp"]) + timedelta(minutes=1)
-                if self.legs
+                as_utc(self.legs[-1]["timestamp"]) + timedelta(minutes=1)
+                if self.legs and known_legacy_ms(self.legs[-1]["timestamp"]) is not None
                 else datetime.combine(self.entry_day, time(9, 30), tzinfo=zone)
             )
         local = source_time.astimezone(zone)
@@ -221,17 +235,17 @@ class TradeDialog(QDialog):
         fields = [
             (
                 "timestamp",
-                "账户本地成交时间",
-                local.isoformat(),
+                f"账户本地成交时间（原文 {old_stamp}，需填 UTC 偏移）" if unconfirmed else "账户本地成交时间",
+                "" if unconfirmed else local.isoformat(),
                 None,
-                lambda value: aware_local(value, zone),
+                utc if unconfirmed else lambda value: aware_local(value, zone),
             ),
             (
                 "venue_time",
                 f"交易所成交时间 · {exchange.key}",
-                venue.isoformat(),
+                "" if unconfirmed else venue.isoformat(),
                 None,
-                lambda value: aware_local(value, exchange),
+                lambda value: aware_local(value, exchange) if value or not unconfirmed else None,
             ),
             ("side", "开平", side, [("开仓 / 加仓", "open"), ("减仓 / 平仓", "close")]),
             ("execution_type", "类型", (leg.get("execution_type") or "").split("|")[0]),
@@ -263,7 +277,11 @@ class TradeDialog(QDialog):
         def convert(source, source_zone, target, target_zone):
             try:
                 target.setText(
-                    datetime.fromisoformat(aware_local(source.text().strip(), source_zone))
+                    as_utc(
+                        utc(source.text().strip())
+                        if unconfirmed
+                        else aware_local(source.text().strip(), source_zone)
+                    )
                     .astimezone(target_zone)
                     .isoformat()
                 )
@@ -274,7 +292,9 @@ class TradeDialog(QDialog):
         venue_clock.textEdited.connect(lambda _: convert(venue_clock, exchange, account_clock, zone))
 
         def save(data):
-            data["timestamp"] = aware_local(data["timestamp"], zone)
+            data["timestamp"] = (
+                utc(data["timestamp"]) if unconfirmed else aware_local(data["timestamp"], zone)
+            )
             self.store.execution(self.key, {**leg, **data}, key)
 
         dialog.action = save
@@ -289,7 +309,7 @@ class TradeDialog(QDialog):
 
     def mark(self):
         last = self.store.mark(self.key)
-        timestamp = datetime.now(self.host.zone()).isoformat()
+        timestamp = self.host.clock_source.utcnow().astimezone(self.host.zone()).isoformat()
         fields = [
             ("price", "标记价格", last.get("price"), REQUIRED_POSITIVE),
             (

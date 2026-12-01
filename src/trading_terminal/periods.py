@@ -1,13 +1,14 @@
 import calendar
 import json
 from collections import Counter, defaultdict
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from .accounting import market_day
 from .extensions import Extensions
 from .finance import ZERO, calculate, drawdown, number, ratio, sharpe, summarize, unrealized
 from .store import get, rows, utc
+from .timebase import in_zone, utc_ms
 
 PERIODS = ("日", "周", "月", "年")
 
@@ -48,17 +49,51 @@ def matches(candidate, filters):
 
 
 def local_day(timestamp, zone):
-    return datetime.fromisoformat(timestamp).astimezone(zone).date()
+    return in_zone(timestamp, zone).date()
 
 
 def campaign_day(timestamp, zone, specs):
     return market_day(timestamp, zone, specs) if specs.get("night_start") else local_day(timestamp, zone)
 
 
+def require_confirmed_times(conn, account, *, include_cash=False):
+    unknown = conn.execute(
+        """SELECT 1 FROM trades t WHERE t.account_id=? AND t.deleted=0
+        AND ((t.closed IS NOT NULL AND t.closed_utc_ms IS NULL)
+            OR EXISTS (SELECT 1 FROM executions e WHERE e.trade_id=t.id AND e.timestamp_utc_ms IS NULL))
+        LIMIT 1""",
+        (account,),
+    ).fetchone()
+    if unknown or (
+        include_cash
+        and conn.execute(
+            "SELECT 1 FROM cash WHERE account_id=? AND timestamp_utc_ms IS NULL LIMIT 1", (account,)
+        ).fetchone()
+    ):
+        raise ValueError("该账户有未确认的历史时区，金额统计已暂停。请在系统设置查看历史时间问题。")
+
+
 class Reporting:
     def __init__(self, store):
         self.store = store
         self.db = store.db
+
+    def large_scope(self, accounts):
+        if not accounts:
+            return False
+        marks = ",".join("?" for _ in accounts)
+        with self.db.read() as conn:
+            return bool(
+                conn.execute(
+                    f"SELECT 1 FROM trades WHERE account_id IN ({marks}) AND deleted=0 LIMIT 1 OFFSET 250",
+                    accounts,
+                ).fetchone()
+                or conn.execute(
+                    f"""SELECT 1 FROM trades t JOIN executions e ON t.id=e.trade_id
+                    WHERE t.account_id IN ({marks}) AND t.deleted=0 LIMIT 1 OFFSET 1000""",
+                    accounts,
+                ).fetchone()
+            )
 
     def period(self, account, kind, day, values=None):
         start, _ = bounds(day, kind)
@@ -100,7 +135,8 @@ class Reporting:
                 account = get(conn, "SELECT * FROM accounts WHERE id=?", (account_id,))
                 zone = ZoneInfo(account["zone"])
                 currency = target or account["currency"]
-                sql = "t.account_id=? AND t.deleted=0 AND t.closed IS NOT NULL"
+                require_confirmed_times(conn, account_id)
+                sql = "t.account_id=? AND t.deleted=0 AND t.closed_utc_ms IS NOT NULL"
                 args = [account_id]
                 has_night = conn.execute(
                     """SELECT 1 FROM trades t JOIN instruments i ON i.id=t.instrument_id
@@ -108,11 +144,12 @@ class Reporting:
                     (account_id,),
                 ).fetchone()
                 if start and start > date.min and not has_night:
-                    sql += " AND t.closed>=?"
-                    args.append(max(date.min, start - timedelta(days=1)).isoformat())
+                    sql += " AND t.closed_utc_ms>=?"
+                    args.append(utc_ms(datetime.combine(start - timedelta(days=1), time.min, UTC)))
                 if end and end < date.max:
-                    sql += " AND t.closed<?"
-                    args.append(min(date.max, end + timedelta(days=2)).isoformat())
+                    sql += " AND t.closed_utc_ms<?"
+                    tail = min(2, (date.max - end).days)
+                    args.append(utc_ms(datetime.combine(end + timedelta(days=tail), time.min, UTC)))
                 metadata = defaultdict(dict)
                 for item in conn.execute(
                     f"""SELECT r.trade_id,r.stage,r.fields FROM reviews r
@@ -128,7 +165,7 @@ class Reporting:
                 ):
                     custom[key][definition] = json.loads(value)
                 query = f"""SELECT t.*,i.code,i.market,i.specs FROM trades t JOIN instruments i ON t.instrument_id=i.id
-                          WHERE {sql} ORDER BY t.closed,t.id"""
+                          WHERE {sql} ORDER BY t.closed_utc_ms,t.id"""
                 for row in rows(conn.execute(query, args)):
                     day = campaign_day(row["closed"], zone, json.loads(row["specs"]))
                     if (start and day < start) or (end and day > end):
@@ -203,29 +240,30 @@ class Reporting:
         return report
 
     def daily_snapshot(self, account, day):
-        with self.db.write() as conn:
+        with self.db.read() as conn:
             acct = get(conn, "SELECT * FROM accounts WHERE id=?", (account,))
+            require_confirmed_times(conn, account, include_cash=True)
             zone = ZoneInfo(acct["zone"])
             if day >= datetime.now(zone).date():
                 raise ValueError("请选择已经结束的自然日")
-            cutoff = utc(datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone))
-            start = utc(datetime.combine(day, time.min, tzinfo=zone))
+            cutoff = utc_ms(datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone))
+            start = utc_ms(datetime.combine(day, time.min, tzinfo=zone))
             balance = number(acct["initial"])
             floating = ZERO
             complete = True
             for (amount,) in conn.execute(
-                "SELECT amount FROM cash WHERE account_id=? AND timestamp<?", (account, cutoff)
+                "SELECT amount FROM cash WHERE account_id=? AND timestamp_utc_ms<?", (account, cutoff)
             ):
                 balance += number(amount)
             for record in rows(
                 conn.execute(
                     """SELECT t.* FROM trades t WHERE t.account_id=? AND t.deleted=0
-                    AND EXISTS(SELECT 1 FROM executions e WHERE e.trade_id=t.id AND e.timestamp<?)""",
+                    AND EXISTS(SELECT 1 FROM executions e WHERE e.trade_id=t.id AND e.timestamp_utc_ms<?)""",
                     (account, cutoff),
                 )
             ):
                 _, all_legs = self.store.details(record["id"], conn)
-                legs = [leg for leg in all_legs if leg["timestamp"] < cutoff]
+                legs = [leg for leg in all_legs if utc_ms(leg["timestamp"]) < cutoff]
                 result, events = calculate(legs, record["direction"], record["factor"])
                 for stamp, delta in events:
                     if delta:
@@ -235,9 +273,9 @@ class Reporting:
                 if not result.qty:
                     continue
                 mark = conn.execute(
-                    """SELECT price FROM mark_history WHERE trade_id=? AND timestamp>=? AND timestamp<?
-                                    ORDER BY timestamp DESC LIMIT 1""",
-                    (record["id"], max(start, legs[-1]["timestamp"]), cutoff),
+                    """SELECT price FROM mark_history WHERE trade_id=? AND timestamp_utc_ms>=? AND timestamp_utc_ms<?
+                                    ORDER BY timestamp_utc_ms DESC LIMIT 1""",
+                    (record["id"], max(start, utc_ms(legs[-1]["timestamp"])), cutoff),
                 ).fetchone()
                 if not mark:
                     complete = False
@@ -252,9 +290,18 @@ class Reporting:
                 str(balance),
                 str(floating) if complete else None,
                 str(balance + floating) if complete else None,
+                utc(cutoff),
                 cutoff,
             ]
-            conn.execute("INSERT OR REPLACE INTO daily_equity VALUES(?,?,?,?,?,?,?)", values)
+        with self.db.write() as conn:
+            current = get(conn, "SELECT initial, currency, zone FROM accounts WHERE id=?", (account,))
+            if any(current[key] != acct[key] for key in ("initial", "currency", "zone")):
+                raise ValueError("账户设置已变更，请重新生成资金快照")
+            conn.execute(
+                """INSERT OR REPLACE INTO daily_equity(account_id,day,currency,balance,floating,equity,cutoff,cutoff_utc_ms)
+                            VALUES(?,?,?,?,?,?,?,?)""",
+                values,
+            )
             return balance, floating if complete else None, balance + floating if complete else None
 
     def curves(self, accounts, target=None, start=None, end=None):
@@ -265,7 +312,10 @@ class Reporting:
                 acct = get(conn, "SELECT * FROM accounts WHERE id=?", (account_id,))
                 zone = ZoneInfo(acct["zone"])
                 currency = target or acct["currency"]
-                basis_day = start or local_day(acct["created"], zone)
+                require_confirmed_times(conn, account_id, include_cash=True)
+                basis_day = start or (
+                    local_day(acct["created"], zone) if acct["currency"] != currency else None
+                )
                 fx = self.store.rate(acct["currency"], currency, basis_day, conn=conn)
                 initial += number(acct["initial"]) * fx
                 cash = rows(conn.execute("SELECT * FROM cash WHERE account_id=?", (account_id,)))
@@ -291,7 +341,7 @@ class Reporting:
                     conn.execute(
                         """SELECT e.*,t.currency,t.factor,t.direction FROM executions e
                      JOIN trades t ON e.trade_id=t.id WHERE t.account_id=? AND t.deleted=0
-                     ORDER BY e.trade_id,e.timestamp,e.id""",
+                     ORDER BY e.trade_id,e.timestamp_utc_ms,e.id""",
                         (account_id,),
                     )
                 )

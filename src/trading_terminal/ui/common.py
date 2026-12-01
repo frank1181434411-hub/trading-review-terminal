@@ -1,7 +1,7 @@
 import json
 from decimal import Decimal
 
-from PySide6.QtCore import QObject, QRunnable, Signal, Qt, QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -35,7 +35,7 @@ from .controls import (
     StrictEnumCombo,
     TimezoneCombo,
 )
-from ..tasks import Cancelled, Task
+from .task_manager import Worker as Worker, WorkerSignals as WorkerSignals
 
 
 # Legacy import names remain available for external UI extensions.
@@ -330,29 +330,3 @@ def form(parent, title, fields, action):
     dialog = Form(parent, title, fields)
     dialog.action = action
     return bool(dialog.exec())
-
-
-class WorkerSignals(QObject):
-    done = Signal(object)
-    failed = Signal(str)
-    progress = Signal(int, int, str)
-    cancelled = Signal()
-
-
-class Worker(QRunnable):
-    def __init__(self, action, with_task=False):
-        super().__init__()
-        self.action = action
-        self.with_task = with_task
-        self.signals = WorkerSignals()
-        self.task = Task(self.signals.progress.emit)
-
-    def run(self):
-        try:
-            self.task.check()
-            result = self.action(self.task) if self.with_task else self.action()
-            self.signals.done.emit(result)
-        except Cancelled:
-            self.signals.cancelled.emit()
-        except Exception as exc:
-            self.signals.failed.emit(str(exc))

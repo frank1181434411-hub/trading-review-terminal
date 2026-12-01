@@ -7,6 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from .backup import SCREENSHOT, backup, check, restore
 from .extensions import Extensions
+from .paths import persistent
 from .store import packed
 from .tasks import Task
 
@@ -25,7 +26,7 @@ def attachments(database):
 
 def create_bundle(store, destination, task=None):
     task = task or Task()
-    destination = Path(destination)
+    destination = persistent(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError("已存在同名 ZIP 文件")

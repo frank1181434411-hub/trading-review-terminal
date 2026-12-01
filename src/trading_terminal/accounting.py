@@ -1,8 +1,9 @@
 import json
 from collections import deque
-from datetime import date, datetime, time
+from datetime import date, time
 
 from .finance import ZERO, calculate, number
+from .timebase import in_zone, project_instants, utc_ms
 
 
 def currency_code(code):
@@ -96,10 +97,18 @@ def configured_costs(specs, default_fee, data, factor, earlier, session_day):
 def opening_equity(conn, trade, opened, rate):
     """Use realized equity only when the account had no other outstanding position."""
     account = trade["account_id"]
+    opened = utc_ms(opened)
     if conn.execute(
-        """SELECT 1 FROM executions e INDEXED BY executions_timestamp CROSS JOIN trades t ON e.trade_id=t.id
-        WHERE t.account_id=? AND t.id<>? AND t.deleted=0 AND e.side='open' AND e.timestamp<?
-        AND (t.closed IS NULL OR t.closed>=?) LIMIT 1""",
+        """SELECT 1 FROM cash WHERE account_id=? AND timestamp_utc_ms IS NULL
+         UNION ALL SELECT 1 FROM executions e INDEXED BY executions_utc CROSS JOIN trades t ON t.id=e.trade_id
+          WHERE t.account_id=? AND t.deleted=0 AND e.timestamp_utc_ms IS NULL LIMIT 1""",
+        (account, account),
+    ).fetchone():
+        return None
+    if conn.execute(
+        """SELECT 1 FROM executions e INDEXED BY executions_utc CROSS JOIN trades t ON e.trade_id=t.id
+        WHERE t.account_id=? AND t.id<>? AND t.deleted=0 AND e.side='open' AND e.timestamp_utc_ms<?
+        AND (t.closed_utc_ms IS NULL OR t.closed_utc_ms>=?) LIMIT 1""",
         (account, trade["id"], opened, opened),
     ).fetchone():
         return None
@@ -109,28 +118,28 @@ def opening_equity(conn, trade, opened, rate):
     zone = ZoneInfo(base[2])
     balance = number(base[0])
     for (amount,) in conn.execute(
-        "SELECT amount FROM cash WHERE account_id=? AND timestamp<?", (account, opened)
+        "SELECT amount FROM cash WHERE account_id=? AND timestamp_utc_ms<?", (account, opened)
     ):
         balance += number(amount)
     for key, raw, currency, direction, factor in conn.execute(
         """SELECT id,result,currency,direction,factor FROM trades
-               WHERE account_id=? AND deleted=0 AND closed<?""",
+               WHERE account_id=? AND deleted=0 AND closed_utc_ms<?""",
         (account, opened),
     ):
         try:
             if currency == base[1]:
                 balance += number(json.loads(raw)["net"])
                 continue
-            cursor = conn.execute("SELECT * FROM executions WHERE trade_id=? ORDER BY timestamp,id", (key,))
+            cursor = conn.execute(
+                "SELECT * FROM executions WHERE trade_id=? ORDER BY timestamp_utc_ms,id", (key,)
+            )
             names = [column[0] for column in cursor.description]
-            legs = [dict(zip(names, row)) for row in cursor]
+            legs = [project_instants(dict(zip(names, row))) for row in cursor]
             for leg in legs:
                 leg["manual_slippage"] = leg["execution_type"].endswith("|手动滑点")
 
             def exchange(stamp):
-                return rate(
-                    currency, base[1], datetime.fromisoformat(stamp).astimezone(zone).date(), conn=conn
-                )
+                return rate(currency, base[1], in_zone(stamp, zone).date(), conn=conn)
 
             cash, _ = calculate(legs, direction, factor, exchange=exchange)
             balance += cash.net
@@ -154,9 +163,7 @@ def disposition(row, result):
 def market_day(timestamp, zone, specs):
     from zoneinfo import ZoneInfo
 
-    moment = datetime.fromisoformat(timestamp).astimezone(
-        ZoneInfo(specs["zone"]) if specs.get("zone") else zone
-    )
+    moment = in_zone(timestamp, ZoneInfo(specs["zone"]) if specs.get("zone") else zone)
     night = specs.get("night_start")
     if not night:
         return moment.date()

@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 from .finance import number
 from .store import get, packed, rows, utc
 from .tasks import Task
+from .timebase import utc_ms
 
 COLUMNS = ("timestamp", "open", "high", "low", "close")
 VIEW_LIMIT = 5000
@@ -58,8 +59,7 @@ def cache_rows(
     interval = timedelta(seconds=RESOLUTION[resolution])
     count = gaps = 0
     previous = first = None
-    root = Path(store.setting("market_data", str(store.root / "market_data")))
-    root.mkdir(parents=True, exist_ok=True)
+    root = store.directory("market_data", create=True)
     folder = root / f"bars-{uuid4().hex}"
     folder.mkdir()
     shards = []
@@ -111,8 +111,8 @@ def cache_rows(
             task.commit_boundary()
             with store.db.write() as conn:
                 key = conn.execute(
-                    """INSERT INTO market_index(source,symbol,resolution,first,last,path,price_basis,feed_verified,source_specs)
-                    VALUES(?,?,?,?,?,?,?,?,?)""",
+                    """INSERT INTO market_index(source,symbol,resolution,first,last,path,price_basis,feed_verified,source_specs,first_utc_ms,last_utc_ms)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         source,
                         symbol.upper(),
@@ -123,10 +123,14 @@ def cache_rows(
                         price_basis,
                         int(verified),
                         packed(source_specs or {}),
+                        utc_ms(first),
+                        utc_ms(previous),
                     ),
                 ).lastrowid
                 conn.executemany(
-                    "INSERT INTO market_shards VALUES(?,?,?,?,?)", [(key, *shard) for shard in shards]
+                    """INSERT INTO market_shards(market_id,first,last,path,bar_count,first_utc_ms,last_utc_ms)
+                        VALUES(?,?,?,?,?,?,?)""",
+                    [(key, *shard, utc_ms(shard[0]), utc_ms(shard[1])) for shard in shards],
                 )
         except BaseException:
             for path in folder.glob("*.parquet"):
@@ -145,9 +149,9 @@ def viewport(store, market_id, end, *, start=None, limit=VIEW_LIMIT, executable=
         if executable and dataset["price_basis"] != "raw":
             raise ValueError("前复权价格仅供图表分析，禁止用于成交撮合")
         eligible = conn.execute(
-            """SELECT path,bar_count FROM market_shards WHERE market_id=? AND first<=? AND last>=?
-                         ORDER BY first DESC""",
-            (market_id, end, start),
+            """SELECT path,bar_count FROM market_shards WHERE market_id=? AND first_utc_ms<=? AND last_utc_ms>=?
+                         ORDER BY first_utc_ms DESC""",
+            (market_id, utc_ms(end), utc_ms(start) if start else -(2**63)),
         )
         shards = []
         possible = 0
@@ -181,9 +185,9 @@ def chronological(store, market_id, start, end, *, executable=False, task=None):
         if executable and (not dataset["feed_verified"] or dataset["price_basis"] != "raw"):
             raise ValueError("回放或撮合需要经验证的真实原始行情")
         shards = conn.execute(
-            """SELECT path FROM market_shards WHERE market_id=? AND first<=? AND last>=?
-                              ORDER BY first""",
-            (market_id, end, start),
+            """SELECT path FROM market_shards WHERE market_id=? AND first_utc_ms<=? AND last_utc_ms>=?
+                              ORDER BY first_utc_ms""",
+            (market_id, utc_ms(end), utc_ms(start)),
         ).fetchall()
     with duckdb.connect(config={"threads": 2}) as conn:
         for (path,) in shards:

@@ -2,7 +2,6 @@ import hashlib
 import json
 import logging
 import re
-from pathlib import Path
 from runpy import run_path
 
 from packaging.version import Version
@@ -150,7 +149,7 @@ class Plugins:
     def __init__(self, store, safe=False):
         self.store = store
         self.safe = safe
-        self.path = Path(store.setting("mods", str(store.root / "mods")))
+        self.path = store.directory("mods")
         self.path.mkdir(parents=True, exist_ok=True)
         self.loaded = {}
         self.store.extensions = self

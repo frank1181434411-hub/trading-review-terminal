@@ -4,6 +4,7 @@ from math import sqrt
 from statistics import stdev
 
 from .numeric import number as number
+from .timebase import as_utc
 
 ZERO = Decimal(0)
 
@@ -42,8 +43,6 @@ class Result:
 
 
 def calculate(legs, direction, factor, initial_risk=None, added_risk=None, *, exchange=None):
-    from datetime import datetime
-
     factor = number(factor)
     if factor <= 0 or direction not in {-1, 1}:
         raise ValueError("方向和合约数量系数无效")
@@ -77,9 +76,7 @@ def calculate(legs, direction, factor, initial_risk=None, added_risk=None, *, ex
             result.qty -= qty
             if not result.qty:
                 result.closed = time
-                result.seconds = int(
-                    (datetime.fromisoformat(time) - datetime.fromisoformat(result.opened)).total_seconds()
-                )
+                result.seconds = int((as_utc(time) - as_utc(result.opened)).total_seconds())
         else:
             raise ValueError("成交类型无效")
 

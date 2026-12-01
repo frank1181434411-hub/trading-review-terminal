@@ -11,7 +11,7 @@ from ..backup import backup, check, migrate_database, restore
 from ..bundle_backup import create_bundle, restore_bundle
 from ..extensions import DEFINITION_TYPES, FIELD_TYPES, Extensions
 from ..finance import number
-from ..store import rows, utc
+from ..store import packed, rows, utc
 from ..numeric import (
     MONEY,
     REQUIRED_MONEY,
@@ -78,6 +78,7 @@ class Settings(QWidget):
                 button("从备份恢复", self.restore),
                 button("完整性检查", self.integrity),
                 button("迁移数据库", self.migrate),
+                button("历史时间问题", self.time_issues),
             )
         )
         tab.addLayout(
@@ -265,6 +266,17 @@ class Settings(QWidget):
             save,
         )
 
+    def time_issues(self):
+        issues = self.store.time_issues()
+        if not issues:
+            message(self, "历史时间问题", "迁移未发现缺少时区的历史时间。")
+            return
+        lines = [
+            f"{row['table_name']}.{row['column_name']} {row['record_key']} · {row['original_text']}"
+            for row in issues[:25]
+        ]
+        message(self, "历史时间问题", f"迁移记录 {len(issues)} 项，保留原文。\n" + "\n".join(lines))
+
     def paths(self):
         names = (
             ("screenshots", "截图路径"),
@@ -275,18 +287,26 @@ class Settings(QWidget):
         )
 
         def save(data):
+            locations = {}
             for key, path in data.items():
-                p = Path(path)
-                if not path or not p.is_absolute():
-                    raise ValueError("请输入绝对目录")
-                p.mkdir(parents=True, exist_ok=True)
-            for key, path in data.items():
-                self.store.setting(key, value=path)
+                if not path or not Path(path).is_absolute():
+                    raise FieldError(key, "请输入绝对目录")
+                try:
+                    locations[key] = self.store.paths.resolve(path)
+                except (OSError, ValueError) as exc:
+                    raise FieldError(key, str(exc)) from exc
+            for path in locations.values():
+                path.mkdir(parents=True, exist_ok=True)
+            with self.store.db.write() as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO settings VALUES(?,?)",
+                    [(key, packed(str(path))) for key, path in locations.items()],
+                )
 
         form(
             self,
             "目录设置（现有文件请先复制到新目录）",
-            [(k, title, self.host.directory(k)) for k, title in names],
+            [(k, title, self.store.directory(k)) for k, title in names],
             save,
         )
 
@@ -355,26 +375,32 @@ class Settings(QWidget):
         message(self, "恢复完成", f"恢复前快照 {recovery}\n重启后会重新载入插件与系统配置。")
 
     def integrity(self):
-        def run():
-            with self.store.db.read() as conn:
-                check(conn)
-            message(self, "数据库检查", "SQLite 与外键检查通过。")
+        self.host.background(
+            "数据库检查",
+            lambda: self.check_integrity(),
+            lambda _: message(self, "数据库检查", "SQLite 与外键检查通过。"),
+        )
 
-        guarded(self, run)
+    def check_integrity(self):
+        with self.store.db.read() as conn:
+            check(conn)
 
     def migrate(self):
         path, _ = QFileDialog.getSaveFileName(
             self, "迁移数据库到新位置", str(self.store.db.path), "SQLite (*.sqlite3)"
         )
-        if path:
+        if path and self.allow_restore():
 
-            def run():
+            def migrate():
                 new_db = migrate_database(self.store.db, path)
                 self.host.set_db_location(new_db)
-                message(self, "迁移完成", "新数据库将在重启后使用。请现在关闭程序。")
+                return new_db
+
+            def done(_):
+                message(self, "迁移完成", "新数据库将在重启后使用。")
                 self.host.close()
 
-            guarded(self, run)
+            self.host.background("迁移数据库", migrate, done, modal=True)
 
     def ai(self):
         import keyring
@@ -419,7 +445,7 @@ class Funds(QWidget):
         with self.host.store.db.read() as conn:
             data = rows(
                 conn.execute(
-                    "SELECT * FROM cash WHERE account_id=? ORDER BY timestamp DESC,id DESC",
+                    "SELECT * FROM cash WHERE account_id=? ORDER BY timestamp_utc_ms DESC,id DESC",
                     (self.host.account(),),
                 )
             )
@@ -464,15 +490,13 @@ class Funds(QWidget):
         )
 
     def add(self):
-        from datetime import datetime
-
         account = self.host.account()
         if not account:
             return
         choices = [("未选择", None)] + [
             (r["name"], r["id"]) for r in self.host.store.list("accounts") if r["id"] != account
         ]
-        stamp = datetime.now(self.host.zone()).isoformat()
+        stamp = self.host.clock_source.utcnow().astimezone(self.host.zone()).isoformat()
         fields = [
             ("timestamp", "资金时间（含偏移）", stamp, None, utc),
             ("kind", "类型", "入金", ("入金", "出金", "划转", "利息", "分红", "其他")),

@@ -1,5 +1,6 @@
 import argparse
 import sys
+from multiprocessing import freeze_support
 from pathlib import Path
 
 if not getattr(sys, "frozen", False):
@@ -25,4 +26,5 @@ def main():
 
 
 if __name__ == "__main__":
+    freeze_support()
     raise SystemExit(main())

@@ -4,7 +4,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import keyring
 
-from .store import now, packed
+from .store import packed
+from .timebase import utc_ms
 
 SERVICE = "TradingReviewTerminal"
 
@@ -63,4 +64,9 @@ def summarize(config, payload):
 
 def save(store, account, scope, text):
     with store.db.write() as conn:
-        conn.execute("INSERT INTO ai_notes VALUES(NULL,?,?,?,?)", (account, scope, now(), text))
+        created = store.timestamp()
+        conn.execute(
+            """INSERT INTO ai_notes(account_id,scope,created,analysis,created_utc_ms)
+                       VALUES(?,?,?,?,?)""",
+            (account, scope, created, text, utc_ms(created)),
+        )

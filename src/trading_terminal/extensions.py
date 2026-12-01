@@ -1,6 +1,5 @@
 import json
 from datetime import date, time
-from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image
@@ -177,7 +176,7 @@ class Extensions:
         return actual, outcome
 
     def screenshot_dir(self):
-        return Path(self.store.setting("screenshots", str(self.store.root / "screenshots")))
+        return self.store.directory("screenshots")
 
     def add_image(self, trade, stage, path):
         folder = self.screenshot_dir()

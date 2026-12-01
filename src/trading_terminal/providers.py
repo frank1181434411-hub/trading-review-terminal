@@ -5,7 +5,7 @@ from typing import Protocol
 
 from openpyxl import load_workbook
 
-from .store import now
+from .timebase import utc_ms
 from .tasks import Task
 
 REQUIRED = ("external_id", "execution_id", "code", "direction", "timestamp", "side", "qty", "price")
@@ -130,19 +130,18 @@ def import_executions(store, account, path, source, data, *, task=None):
     if not source or source == "manual":
         raise ValueError("请输入独立的数据来源名称")
     instruments = {row["code"]: row["id"] for row in store.list("instruments")}
-    count = 0
-    from .store import utc
-
     order = []
     for index, item in enumerate(data, 2):
         task.check()
         try:
-            timestamp = utc(item["timestamp"])
+            timestamp = utc_ms(item["timestamp"])
         except ValueError as exc:
             raise ValueError(f"第 {index} 行的时间无效，需包含 UTC 偏移") from exc
         order.append((timestamp, index, item))
     order.sort(key=lambda item: (item[0], item[1]))
-    with store.db.write() as conn:
+
+    def insert(conn):
+        count = 0
         for visited, (_, index, data) in enumerate(order):
             if visited % 100 == 0:
                 task.report(visited, len(order), "正在原子导入成交")
@@ -195,9 +194,15 @@ def import_executions(store, account, path, source, data, *, task=None):
             except Exception as exc:
                 raise ValueError(f"第 {index} 行 {exc}") from exc
         task.commit_boundary()
+        imported = store.timestamp()
         conn.execute(
-            "INSERT INTO imports VALUES(NULL,?,?,?,?,?)", (account, source, Path(path).name, now(), count)
+            """INSERT INTO imports(account_id,source,filename,imported,count,imported_utc_ms)
+                       VALUES(?,?,?,?,?,?)""",
+            (account, source, Path(path).name, imported, count, utc_ms(imported)),
         )
+        return count
+
+    count = store.db.transaction(insert)
     store.emit("data_imported", account=account, count=count)
     return count
 

@@ -1,5 +1,11 @@
 # 需求追踪矩阵
 
+## 数据库与底层架构第二阶段
+
+- 并发读写、排队、关闭、旧库升级、幂等与失败恢复见 `test_database_stage2.py`。
+- UTC 毫秒、经纪商时区、NTP 缓存、任务与工作区路径见 `test_time_tasks_paths_stage2.py`。GUI 的大规模统计走后台线程见 `test_gui_stage2.py`。
+- 迁移与 API 兼容策略见 [第二阶段记录](DATABASE_STAGE2.md)。
+
 ## 基础设置第一阶段
 
 控件、预设、账务公式与兼容性实现见 [第一阶段记录](SETTINGS_STAGE1.md)。对应自动化验证集中于 `tests/test_settings_stage1.py`，并运行现有全部测试。

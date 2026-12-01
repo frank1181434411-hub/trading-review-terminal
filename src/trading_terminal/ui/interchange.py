@@ -9,7 +9,7 @@ from ..deals_sync import fetch_deals
 from ..excel import export_xlsx
 from ..market import cache_bars, indexed
 from ..market_sync import synchronize
-from ..store import utc
+from ..store import rows, utc
 from ..providers import REQUIRED, import_executions, read_file
 from .common import Grid, alert, button, confirm, form, guarded, message, ribbon
 from .network import NetworkRequest
@@ -52,10 +52,15 @@ class Interchange(QWidget):
     def refresh(self):
         with self.host.store.db.read() as conn:
             self.notes.fill(
-                conn.execute(
-                    "SELECT scope,created,analysis FROM ai_notes WHERE account_id=? ORDER BY id DESC",
-                    (self.host.account(),),
-                ).fetchall()
+                [
+                    (row["scope"], row["created"], row["analysis"])
+                    for row in rows(
+                        conn.execute(
+                            "SELECT scope,created,created_utc_ms,analysis FROM ai_notes WHERE account_id=? ORDER BY id DESC",
+                            (self.host.account(),),
+                        )
+                    )
+                ]
             )
 
     def choose_mod_handler(self, slot, title):

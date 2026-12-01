@@ -1,16 +1,13 @@
-import json
 import logging
 import sys
-from datetime import datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import (
+    QEventLoop,
     QLibraryInfo,
     QLocale,
     QLockFile,
     QSignalBlocker,
-    QThreadPool,
     QTimer,
     QTranslator,
     Qt,
@@ -32,11 +29,14 @@ from PySide6.QtWidgets import (
 
 from ..backup import automatic
 from ..database import Database
+from ..ntp_clock import NetworkClock
+from ..paths import WorkspacePaths, find_workspace, resources
 from ..periods import Reporting
 from ..plugins import Plugins
 from ..store import Store
 from .analytics import Analytics
-from .common import SelectionBox, Worker, alert, button
+from .common import SelectionBox, alert, button
+from .task_manager import TaskManager, Worker
 from .interchange import Interchange
 from .history import HistoryPanel, StrategyPanel
 from .journal import Journal
@@ -47,19 +47,20 @@ TITLE = "全市场交易复盘与策略回测终端"
 
 
 class Window(QMainWindow):
-    def __init__(self, root, safe=False):
+    def __init__(self, root, safe=False, *, database=None, calibrate=False):
         super().__init__()
-        self.root = root
-        config = self.root / "config" / "workspace.json"
-        self.db_config = config
-        location = (
-            json.loads(config.read_text(encoding="utf-8")).get("database") if config.is_file() else None
-        )
-        self.store = Store(Database(location or root / "data" / "terminal.sqlite3"), root)
+        self.paths = WorkspacePaths(root)
+        self.root = self.paths.root
+        self.db_config = self.paths.config
+        self.clock_source = NetworkClock(self.paths.resolve("config/ntp-cache.json"))
+        self.store = Store(database or Database(self.paths.database()), self.root, clock=self.clock_source)
         self.reporting = Reporting(self.store)
         self.plugins = Plugins(self.store, safe)
         self.plugins.load()
         self.workers = {}
+        self.tasks = TaskManager(self)
+        self._closing = False
+        self.tasks.idle.connect(self.complete_close)
         self.light = self.store.setting("light", False)
         self.red_up = self.store.setting("red_up", True)
         self.setWindowTitle(TITLE)
@@ -134,6 +135,11 @@ class Window(QMainWindow):
         self.backup_timer.timeout.connect(self.schedule_backup)
         self.backup_timer.start()
         QTimer.singleShot(0, lambda: self.schedule_backup(startup=True))
+        self.ntp_timer = QTimer(self, interval=3600000)
+        self.ntp_timer.timeout.connect(self.synchronize_clock)
+        if calibrate and self.paths.load_config().get("ntp_enabled", True):
+            self.ntp_timer.start()
+            QTimer.singleShot(500, self.synchronize_clock)
         QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self.nav.setCurrentRow(0))
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.nav.setCurrentRow(1))
         self.store.emit("application_started")
@@ -192,19 +198,22 @@ class Window(QMainWindow):
             page.refresh()
 
     def update_clock(self):
-        moment = datetime.now(self.zone()).strftime("%Y-%m-%d  %H:%M:%S  %Z")
+        moment = self.clock_source.utcnow().astimezone(self.zone()).strftime("%Y-%m-%d  %H:%M:%S  %Z")
         self.clock.setText(moment)
+        source = "NTP 校准" if self.clock_source.offset() is not None else "系统时钟"
+        self.clock.setToolTip(f"账户统计时区 · {source}")
+
+    def synchronize_clock(self):
+        if not self._closing:
+            self.background(
+                "校准时钟", self.clock_source.synchronize, lambda _: self.update_clock(), quiet=True
+            )
 
     def directory(self, key):
-        path = Path(self.store.setting(key, str(self.root / key)))
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        return self.store.directory(key, create=True)
 
     def set_db_location(self, path):
-        self.db_config.parent.mkdir(parents=True, exist_ok=True)
-        pending = self.db_config.with_suffix(".tmp")
-        pending.write_text(json.dumps({"database": str(path)}), encoding="utf-8")
-        pending.replace(self.db_config)
+        self.paths.choose_database(path)
 
     def update_theme(self):
         self.setStyleSheet(styles(self.light))
@@ -226,7 +235,7 @@ class Window(QMainWindow):
         return "#e2797f" if (value > 0) == self.red_up else "#3aac91"
 
     def schedule_backup(self, startup=False):
-        if not self.workers:
+        if not self._closing and (startup or not self.workers):
             self.background(
                 "自动备份",
                 lambda: automatic(
@@ -247,6 +256,7 @@ class Window(QMainWindow):
         quiet=False,
         with_task=False,
         on_error=None,
+        on_cancel=None,
     ):
         progress = None
         worker = Worker(action, with_task=with_task)
@@ -283,8 +293,13 @@ class Window(QMainWindow):
                 dialog.deleteLater()
             if not quiet:
                 self.statusBar().clearMessage()
+            if self._closing:
+                return
             if canceled:
-                self.statusBar().showMessage("作业已取消", 3500)
+                if on_cancel:
+                    on_cancel()
+                if not quiet:
+                    self.statusBar().showMessage("作业已取消", 3500)
                 return
             if error:
                 if on_error:
@@ -296,17 +311,26 @@ class Window(QMainWindow):
             else:
                 callback(result)
 
-        queued = Qt.ConnectionType.QueuedConnection
-        worker.signals.done.connect(finish, queued)
-        worker.signals.failed.connect(lambda error: finish(error, True), queued)
-        worker.signals.cancelled.connect(lambda: finish(None, cancelled=True), queued)
-        worker.signals.progress.connect(set_progress, queued)
-        QThreadPool.globalInstance().start(worker)
-        return worker.task
+        return self.tasks.start(
+            worker,
+            done=finish,
+            failed=lambda error: finish(error, True),
+            cancelled=lambda: finish(None, cancelled=True),
+            progress=set_progress,
+        )
+
+    def complete_close(self):
+        if self._closing and self.isVisible():
+            QTimer.singleShot(0, self.close)
 
     def closeEvent(self, event):
-        if any(dialog is not None for dialog in self.workers.values()):
-            self.statusBar().showMessage("等待数据库作业或网络请求完成。", 4000)
+        if not self._closing:
+            self._closing = True
+            self.tasks.shutdown()
+            self.backup_timer.stop()
+            self.ntp_timer.stop()
+        if self.workers:
+            self.statusBar().showMessage("正在结束后台任务及提交账本。")
             event.ignore()
             return
         self.store.emit("application_closing")
@@ -314,15 +338,7 @@ class Window(QMainWindow):
 
 
 def workspace(args):
-    if args.workspace:
-        return args.workspace.resolve()
-    if getattr(sys, "frozen", False):
-        folder = Path(sys.executable).resolve().parent
-        for directory in folder.parents:
-            if (directory / "AGENTS.md").is_file() and (directory / "dist") in folder.parents:
-                return directory
-        return folder
-    return Path(__file__).resolve().parents[3]
+    return find_workspace(args.workspace)
 
 
 def run(args):
@@ -332,7 +348,7 @@ def run(args):
     translator = QTranslator(app)
     translations = [QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)]
     if getattr(sys, "frozen", False):
-        translations.insert(0, str(Path(sys._MEIPASS) / "translations"))
+        translations.insert(0, str(resources() / "translations"))
     if any(translator.load(locale, "qtbase", "_", folder) for folder in translations):
         app.installTranslator(translator)
     app.setApplicationName(TITLE)
@@ -346,17 +362,53 @@ def run(args):
         if not args.smoke:
             alert(None, "工作区已打开", "请关闭同一工作区的其他窗口，或使用独立工作区。")
         return 1
+    database = window = None
     try:
-        window = Window(root, args.safe_mode)
+        database = open_database(WorkspacePaths(root), args.smoke)
+        window = Window(root, args.safe_mode, database=database, calibrate=not args.smoke)
+        window.show()
+        if args.smoke:
+            QTimer.singleShot(300, app.quit)
+        return app.exec()
     except Exception as exc:
-        logging.exception("Startup failed")
+        logging.exception("启动失败")
         if not args.smoke:
-            QMessageBox.critical(None, "启动失败", str(exc))
+            alert(None, "启动失败", str(exc), QMessageBox.Icon.Critical)
         return 1
-    window.show()
-    if args.smoke:
-        QTimer.singleShot(300, app.quit)
-    result = app.exec()
-    QThreadPool.globalInstance().waitForDone()
-    window.store.db.engine.dispose()
-    return result
+    finally:
+        if window:
+            window.tasks.shutdown()
+            window.tasks.wait()
+        if database:
+            database.close()
+        lock.unlock()
+
+
+def open_database(paths, smoke):
+    loop = QEventLoop()
+    tasks = TaskManager()
+    progress = QProgressDialog("正在检查账本及数据库版本…", "", 0, 0)
+    progress.setCancelButton(None)
+    progress.setWindowTitle("打开交易账本")
+    progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+    outcome = {}
+
+    def finish(**values):
+        outcome.update(values)
+        loop.quit()
+
+    tasks.start(
+        Worker(lambda: Database(paths.database())),
+        done=lambda db: finish(database=db),
+        failed=lambda error: finish(error=error),
+        cancelled=lambda: finish(error="数据库打开已取消"),
+        progress=lambda *_: None,
+    )
+    if not smoke:
+        progress.show()
+    loop.exec()
+    tasks.wait()
+    progress.hide()
+    if "error" in outcome:
+        raise RuntimeError(outcome["error"])
+    return outcome["database"]

@@ -2,9 +2,8 @@ import json
 import logging
 from collections import defaultdict
 from contextlib import contextmanager
-from datetime import date, datetime, time, timezone
+from datetime import date, time
 from decimal import Decimal
-from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -13,20 +12,8 @@ from .finance import ZERO, calculate, number, planned_risk
 from .instrument_terms import contract_factor, positive_field, validate_specs
 from .review_fields import STAGES
 from .numeric import FieldError
-
-
-def now():
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
-
-
-def utc(value):
-    try:
-        value = datetime.fromisoformat(value) if isinstance(value, str) else value
-    except ValueError as exc:
-        raise FieldError("timestamp", "请输入含 UTC 偏移的时间，例如 2026-01-02T09:30:00+08:00") from exc
-    if not isinstance(value, datetime) or value.utcoffset() is None:
-        raise FieldError("timestamp", "时间必须含 UTC 偏移")
-    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+from .paths import WorkspacePaths
+from .timebase import in_zone, known_legacy_ms, now as now, project_instants, utc as utc, utc_ms
 
 
 def packed(value):
@@ -35,7 +22,7 @@ def packed(value):
 
 def rows(cursor):
     keys = [column[0] for column in cursor.description]
-    return [dict(zip(keys, row)) for row in cursor]
+    return [project_instants(dict(zip(keys, row))) for row in cursor]
 
 
 def get(conn, statement, params=()):
@@ -46,10 +33,24 @@ def get(conn, statement, params=()):
 
 
 class Store:
-    def __init__(self, database, root):
+    def __init__(self, database, root, *, clock=None):
         self.db = database
-        self.root = Path(root)
+        self.paths = WorkspacePaths(root)
+        self.root = self.paths.root
         self.events = defaultdict(list)
+        self.timestamp = (lambda: utc(clock.utcnow())) if clock else now
+
+    def directory(self, key, *, create=False):
+        path = self.paths.resolve(self.setting(key) or key)
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def time_issues(self):
+        with self.db.read() as conn:
+            return rows(
+                conn.execute("SELECT * FROM legacy_time_issues ORDER BY table_name,column_name,record_key")
+            )
 
     def emit(self, event, **payload):
         for handler in tuple(self.events[event]):
@@ -110,8 +111,11 @@ class Store:
             ).fetchone():
                 raise FieldError("name", "账户名称已存在")
             if key is None:
+                created = self.timestamp()
                 key = conn.execute(
-                    "INSERT INTO accounts VALUES (NULL,?,?,?,?,?,?,?,?,?,?)", (*values, now())
+                    """INSERT INTO accounts(name,kind,initial,currency,zone,platform,fee,risk,notes,created,created_utc_ms)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (*values, created, utc_ms(created)),
                 ).lastrowid
                 event = "account_created"
             else:
@@ -238,15 +242,16 @@ class Store:
         with self.using(conn) as db:
             asset = get(db, "SELECT * FROM instruments WHERE id=?", (instrument,))
             factor = contract_factor(asset["multiplier"], json.loads(asset["specs"]).get("size"))
+            created = self.timestamp()
             key = db.execute(
                 """INSERT INTO trades(account_id,instrument_id,direction,created,factor,currency,
-                              initial_risk,added_risk,source,external_id,disposition,requested_qty,opening_equity)
-                              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                              initial_risk,added_risk,source,external_id,disposition,requested_qty,opening_equity,created_utc_ms)
+                              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     account,
                     instrument,
                     direction,
-                    now(),
+                    created,
                     str(factor),
                     asset["currency"],
                     str(number(risk)) if risk is not None else None,
@@ -256,6 +261,7 @@ class Store:
                     disposition,
                     str(number(requested_qty)) if requested_qty not in (None, "") else None,
                     opening_equity_value,
+                    utc_ms(created),
                 ),
             ).lastrowid
         if conn is None:
@@ -294,7 +300,9 @@ class Store:
             with self.db.read() as connection:
                 return self.details(trade, connection)
         record = get(conn, "SELECT * FROM trades WHERE id=?", (trade,))
-        legs = rows(conn.execute("SELECT * FROM executions WHERE trade_id=? ORDER BY timestamp,id", (trade,)))
+        legs = rows(
+            conn.execute("SELECT * FROM executions WHERE trade_id=? ORDER BY timestamp_utc_ms,id", (trade,))
+        )
         for leg in legs:
             leg["manual_slippage"] = leg["execution_type"].endswith("|手动滑点")
         return record, legs
@@ -309,6 +317,11 @@ class Store:
             *(plan.get(name) for name in ("目标开仓价格", "预设止损", "预设止盈", "计划仓位")),
         )
         effective = number(record["locked_risk"] or record["initial_risk"] or 0) or risk
+        try:
+            for leg in legs:
+                utc_ms(leg["timestamp"])
+        except FieldError as exc:
+            raise FieldError("timestamp", "该主单含未确认的历史时区，请先更正历史时间") from exc
         result, _ = calculate(legs, record["direction"], record["factor"], effective, record["added_risk"])
         value = {**result.payload(), "risk": effective, "planned_ratio": reward}
         equity = record["opening_equity"]
@@ -318,13 +331,16 @@ class Store:
             basis_time = result.opened
         locked = record["locked_risk"] or (str(effective) if result.opened and effective else None)
         conn.execute(
-            "UPDATE trades SET closed=?,result=?,locked_risk=?,opening_equity=?,basis_time=? WHERE id=?",
+            """UPDATE trades SET closed=?,result=?,locked_risk=?,opening_equity=?,basis_time=?,
+               closed_utc_ms=?,basis_time_utc_ms=? WHERE id=?""",
             (
                 result.closed,
                 packed(value),
                 locked,
                 str(equity) if equity is not None else None,
                 basis_time,
+                utc_ms(result.closed) if result.closed else None,
+                known_legacy_ms(basis_time),
                 key,
             ),
         )
@@ -396,9 +412,9 @@ class Store:
                 earlier = rows(
                     db.execute(
                         """SELECT * FROM executions WHERE trade_id=?
-                    AND (timestamp<? OR (timestamp=? AND id<?)) AND id IS NOT ?
-                    ORDER BY timestamp,id""",
-                        (trade, values[0], values[0], key or 2**63 - 1, key),
+                    AND (timestamp_utc_ms<? OR (timestamp_utc_ms=? AND id<?)) AND id IS NOT ?
+                    ORDER BY timestamp_utc_ms,id""",
+                        (trade, utc_ms(values[0]), utc_ms(values[0]), key or 2**63 - 1, key),
                     )
                 )
                 zone = ZoneInfo(terms["zone"])
@@ -419,16 +435,18 @@ class Store:
             values = (*values[:4], charges[0], *values[5:])
             if key is None:
                 db.execute(
-                    "INSERT INTO executions VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (trade, *values, *charges[1:]),
+                    """INSERT INTO executions(trade_id,timestamp,side,qty,price,fee,spread,slippage,swap,adjustment,
+                    stop,target,reference,execution_type,notes,external_id,source,platform_pnl,tax,commission,timestamp_utc_ms)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (trade, *values, *charges[1:], utc_ms(values[0])),
                 )
                 event = "execution_added"
             else:
                 cursor = db.execute(
                     """UPDATE executions SET timestamp=?,side=?,qty=?,price=?,fee=?,spread=?,
                   slippage=?,swap=?,adjustment=?,stop=?,target=?,reference=?,execution_type=?,notes=?,
-                  external_id=?,source=?,platform_pnl=?,tax=?,commission=? WHERE id=? AND trade_id=?""",
-                    (*values, *charges[1:], key, trade),
+                  external_id=?,source=?,platform_pnl=?,tax=?,commission=?,timestamp_utc_ms=? WHERE id=? AND trade_id=?""",
+                    (*values, *charges[1:], utc_ms(values[0]), key, trade),
                 )
                 if not cursor.rowcount:
                     raise ValueError("成交不存在")
@@ -510,16 +528,23 @@ class Store:
             result = json.loads(record["result"])
             if not legs or not number(result["qty"]) or record["deleted"]:
                 raise ValueError("标价只能用于仍有持仓的交易")
-            if timestamp < legs[-1]["timestamp"] or timestamp > now():
+            if utc_ms(timestamp) < utc_ms(legs[-1]["timestamp"]) or utc_ms(timestamp) > utc_ms(
+                self.timestamp()
+            ):
                 raise FieldError("timestamp", "标记时间应不早于最新成交，也不能晚于现在")
             if price <= 0:
                 raise ValueError("估值价格必须为正")
-            conn.execute("INSERT OR REPLACE INTO mark_history VALUES(?,?,?)", (trade, timestamp, str(price)))
+            instant = utc_ms(timestamp)
             conn.execute(
-                """INSERT INTO marks VALUES(?,?,?)
-                         ON CONFLICT(trade_id) DO UPDATE SET price=excluded.price,timestamp=excluded.timestamp
-                         WHERE excluded.timestamp>=marks.timestamp""",
-                (trade, str(price), timestamp),
+                "INSERT OR REPLACE INTO mark_history(trade_id,timestamp,price,timestamp_utc_ms) VALUES(?,?,?,?)",
+                (trade, timestamp, str(price), instant),
+            )
+            conn.execute(
+                """INSERT INTO marks(trade_id,price,timestamp,timestamp_utc_ms) VALUES(?,?,?,?)
+                         ON CONFLICT(trade_id) DO UPDATE SET price=excluded.price,timestamp=excluded.timestamp,
+                         timestamp_utc_ms=excluded.timestamp_utc_ms
+                         WHERE marks.timestamp_utc_ms IS NULL OR excluded.timestamp_utc_ms>=marks.timestamp_utc_ms""",
+                (trade, str(price), timestamp, instant),
             )
         self.emit("trade_updated", id=trade)
 
@@ -573,8 +598,16 @@ class Store:
         with self.db.write() as conn:
             if kind != "划转":
                 conn.execute(
-                    "INSERT INTO cash VALUES(NULL,?,?,?,?,NULL,?)",
-                    (account, timestamp, kind, str(-amount if kind == "出金" else amount), notes),
+                    """INSERT INTO cash(account_id,timestamp,kind,amount,transfer,notes,timestamp_utc_ms)
+                         VALUES(?,?,?,?,NULL,?,?)""",
+                    (
+                        account,
+                        timestamp,
+                        kind,
+                        str(-amount if kind == "出金" else amount),
+                        notes,
+                        utc_ms(timestamp),
+                    ),
                 )
                 return
             if recipient == account or recipient is None:
@@ -582,7 +615,7 @@ class Store:
             origin = get(conn, "SELECT currency,zone FROM accounts WHERE id=?", (account,))
             source = origin["currency"]
             target = get(conn, "SELECT currency FROM accounts WHERE id=?", (recipient,))["currency"]
-            rate_day = datetime.fromisoformat(timestamp).astimezone(ZoneInfo(origin["zone"])).date()
+            rate_day = in_zone(timestamp, origin["zone"]).date()
             received = (
                 number(incoming)
                 if incoming not in (None, "")
@@ -592,10 +625,11 @@ class Store:
                 raise FieldError("incoming", "到账金额无效")
             transfer = uuid4().hex
             conn.executemany(
-                "INSERT INTO cash VALUES(NULL,?,?,?,?,?,?)",
+                """INSERT INTO cash(account_id,timestamp,kind,amount,transfer,notes,timestamp_utc_ms)
+                     VALUES(?,?,?,?,?,?,?)""",
                 [
-                    (account, timestamp, kind, str(-amount), transfer, notes),
-                    (recipient, timestamp, kind, str(received), transfer, notes),
+                    (account, timestamp, kind, str(-amount), transfer, notes, utc_ms(timestamp)),
+                    (recipient, timestamp, kind, str(received), transfer, notes, utc_ms(timestamp)),
                 ],
             )
 

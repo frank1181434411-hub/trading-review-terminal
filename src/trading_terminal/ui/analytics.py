@@ -50,6 +50,8 @@ class Analytics(QWidget):
         super().__init__()
         self.host, self.period, self.attribution = host, period, attribution
         self.filters = {}
+        self.scope_version = 0
+        self.scope_task = None
         self.target = None
         self.included = None
         self.data = []
@@ -158,7 +160,13 @@ class Analytics(QWidget):
         return accounts, start, end, self.target, self.filters
 
     def refresh(self):
-        accounts, start, end, target, filters = self.selected_scope()
+        scope = self.selected_scope()
+        accounts, _, _, _, _ = scope
+        self.scope_version += 1
+        version = self.scope_version
+        if self.scope_task:
+            self.scope_task.cancel()
+            self.scope_task = None
         self.data = []
         self.curve = []
         self.metrics.fill([])
@@ -166,21 +174,53 @@ class Analytics(QWidget):
         if not accounts:
             self.plot() if not self.period else self.tree.clear()
             return
+        if self.host.reporting.large_scope(accounts):
+            self.heading.setText("正在后台计算统计…")
+            self.scope_task = self.host.background(
+                "计算交易统计",
+                lambda task: self.calculate_scope(scope, task),
+                lambda result: self.show_scope(scope, version, result),
+                with_task=True,
+                cancellable=True,
+                quiet=True,
+                on_error=lambda: self.show_scope(scope, version, (None, "统计计算失败")),
+                on_cancel=lambda: self.show_scope(scope, version, (None, "统计计算已取消")),
+            )
+        else:
+            self.show_scope(scope, version, self.calculate_scope(scope))
+
+    def calculate_scope(self, scope, task=None):
+        accounts, start, end, target, filters = scope
         try:
             report = self.host.reporting
-            self.data = report.campaign_rows(accounts, start, end, target, filters)
-            metrics = report.report(self.data)
-            beginning, self.curve, (amount, fraction), sharpe = report.curves(accounts, target, start, end)
-            self.beginning = beginning
-            metrics["资金余额"] = self.curve[-1][1] if self.curve else beginning
-            metrics["已实现交易收益率"] = ratio(self.curve[-1][2] if self.curve else ZERO, beginning)
+            if task:
+                task.report(0, 2, "正在汇总交易")
+            with report.db.read():
+                data = report.campaign_rows(accounts, start, end, target, filters)
+                metrics = report.report(data)
+                if task:
+                    task.report(1, 2, "正在计算资金曲线")
+                beginning, curve, (amount, fraction), sharpe = report.curves(accounts, target, start, end)
+            metrics["资金余额"] = curve[-1][1] if curve else beginning
+            metrics["已实现交易收益率"] = ratio(curve[-1][2] if curve else ZERO, beginning)
             metrics["资金余额最大回撤"] = amount
             metrics["资金余额回撤率"] = fraction
             metrics["夏普（有活动日）"] = sharpe
+            return (data, curve, beginning, metrics), ""
         except ValueError as exc:
-            self.heading.setText(str(exc))
+            return None, str(exc)
+
+    def show_scope(self, scope, version, result):
+        if version != self.scope_version:
+            return
+        self.scope_task = None
+        accounts, start, end, target, filters = scope
+        payload, error = result
+        if error:
+            self.heading.setText(error)
             self.plot() if not self.period else self.tree.clear()
             return
+        self.data, self.curve, self.beginning, metrics = payload
         for name, metric, context in self.host.plugins.analysis_handlers("metric", self.data):
             try:
                 metrics[name] = metric(context)
@@ -205,6 +245,7 @@ class Analytics(QWidget):
             if not self.data:
                 status += "    ·    当前范围暂无已关闭交易"
             self.plot()
+        self.heading.setText(status)
         percentage = {"胜率", "亏损率", "保本率", "逻辑一致率", "资金余额回撤率", "已实现交易收益率"}
         self.metrics.fill(
             [

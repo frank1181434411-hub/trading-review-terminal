@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from .paths import persistent
+
 
 SCREENSHOT = re.compile(r"[a-f0-9]{32}\.png\Z", re.IGNORECASE)
 
@@ -18,23 +20,24 @@ def check(conn):
 
 
 def backup(database, directory):
-    directory = Path(directory)
+    directory = persistent(directory)
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-    path = directory / f"terminal-{stamp}.sqlite3"
+    path = directory / f"terminal-{stamp}-{uuid4().hex[:8]}.sqlite3"
+    staged = path.with_suffix(".tmp")
     try:
         with database.read() as source:
-            with closing(sqlite3.connect(path)) as target:
+            with closing(sqlite3.connect(staged)) as target:
                 source.backup(target)
                 check(target)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+        staged.rename(path)
+    finally:
+        staged.unlink(missing_ok=True)
     return path
 
 
 def restore(database, path):
-    path = Path(path).resolve(strict=True)
+    path = persistent(path)
     if path == database.path:
         raise ValueError("请选择独立的备份文件")
     with TemporaryDirectory(prefix=".restore-", dir=database.path.parent) as scratch:
@@ -42,29 +45,34 @@ def restore(database, path):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
             source.execute("PRAGMA trusted_schema=OFF")
             check(source)
-            version = source.execute("SELECT version_num FROM alembic_version").fetchone()
-            with database.read() as current:
-                target_version = current.execute("SELECT version_num FROM alembic_version").fetchone()
-                if version != target_version:
-                    raise ValueError("备份数据库版本与当前版本不同")
-                permissions = current.execute(
-                    "SELECT key,value FROM settings WHERE key='mods' OR key LIKE 'mod/%'"
-                ).fetchall()
             with closing(sqlite3.connect(staged)) as working:
                 source.backup(working)
+        from .database import Database
+
+        upgrade = Database(staged)
+        upgrade.close()
+
+        def publish(target):
+            with closing(sqlite3.connect(staged)) as working:
                 working.execute("PRAGMA trusted_schema=OFF")
+                expected = "SELECT name,sql FROM sqlite_master WHERE type IN ('view','trigger') ORDER BY name"
+                if working.execute(expected).fetchall() != target.execute(expected).fetchall():
+                    raise ValueError("备份数据库包含不兼容的视图或触发器")
                 filenames = working.execute("SELECT filename FROM screenshots").fetchall()
                 if any(not isinstance(name, str) or not SCREENSHOT.fullmatch(name) for (name,) in filenames):
                     raise ValueError("备份包含不受支持的截图文件名")
+                permissions = target.execute(
+                    "SELECT key,value FROM settings WHERE key='mods' OR key LIKE 'mod/%'"
+                ).fetchall()
                 working.execute("DELETE FROM settings WHERE key='mods' OR key LIKE 'mod/%'")
                 working.executemany("INSERT INTO settings VALUES(?,?)", permissions)
                 working.commit()
                 check(working)
                 recovery = backup(database, database.path.parent / "before-restore")
-                with database.read() as target:
-                    working.backup(target)
-                    check(target)
-    return recovery
+                working.backup(target)
+                return recovery
+
+        return database.maintenance(publish)
 
 
 def automatic(database, directory, keep=7, interval=86400):
@@ -80,7 +88,7 @@ def automatic(database, directory, keep=7, interval=86400):
 
 
 def migrate_database(database, path):
-    path = Path(path).resolve()
+    path = persistent(path)
     if path.exists():
         raise FileExistsError(path)
     path.parent.mkdir(parents=True, exist_ok=True)

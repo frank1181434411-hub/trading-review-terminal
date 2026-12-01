@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget
 from ..accounting import disposition
 from ..finance import number
 from ..periods import campaign_day
-from ..numeric import MONEY, POSITIVE, RISK
+from ..numeric import MONEY, POSITIVE, RISK, FieldError
 from .common import Grid, button, combo, confirm, form, message, ribbon
 from .trade_dialog import TradeDialog
 
@@ -120,7 +120,10 @@ class Journal(QWidget):
         for row in records[: self.page_size]:
             value = json.loads(row["result"])
             review = self.store.reviews(row["id"])
-            local = campaign_day(row["closed"], zone, json.loads(row["specs"])) if row["closed"] else ""
+            try:
+                local = campaign_day(row["closed"], zone, json.loads(row["specs"])) if row["closed"] else ""
+            except FieldError:
+                local = "历史时区未确认"
             result.append(
                 (
                     row["id"],

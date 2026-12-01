@@ -1,29 +1,12 @@
-from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from .finance import number
-from .store import utc
+from .timebase import broker_time_to_utc, utc_ms
 
 
 def aware_local(text, zone):
-    value = datetime.fromisoformat(text.replace(".", "-", 2) if len(text) > 9 and text[4] == "." else text)
-    if value.tzinfo is not None:
-        return utc(value)
-    zone = ZoneInfo(zone) if isinstance(zone, str) else zone
-    choices = {
-        local.astimezone(timezone.utc)
-        for fold in (0, 1)
-        if (local := value.replace(tzinfo=zone, fold=fold))
-        .astimezone(timezone.utc)
-        .astimezone(zone)
-        .replace(tzinfo=None)
-        == value
-    }
-    if len(choices) != 1:
-        raise ValueError("时间位于夏令时重复或跳过区间，请在报告中提供 UTC 偏移")
-    return utc(choices.pop())
+    return broker_time_to_utc(text, zone)
 
 
 class Tables(HTMLParser):
@@ -113,7 +96,7 @@ def parse_mt4_report(path, zone):
         ) = row[:14]
         try:
             start, end = aware_local(opened, zone), aware_local(closed, zone)
-            if start > end:
+            if utc_ms(start) > utc_ms(end):
                 raise ValueError("平仓时间早于开仓时间")
             data = {
                 "external_id": ticket,
