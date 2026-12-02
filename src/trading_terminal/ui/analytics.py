@@ -1,11 +1,13 @@
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from decimal import Decimal
 
 import pyqtgraph as pg
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
     QDateEdit,
+    QFileDialog,
     QLabel,
     QMenu,
     QSplitter,
@@ -16,13 +18,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..daily_valuations import period_summary
-from ..ledger_finance import realized_return
+from ..dashboard_report import DAILY_COLUMNS, PERIOD_COLUMNS, assemble
+from ..excel import export_dashboard_xlsx
+from ..store import get
 from ..calendars import archive_path, describe_session
 from ..finance import ZERO
 from ..periods import bounds
 from ..timebase import in_zone, utc_ms
-from .common import Grid, button, combo, confirm, form, ribbon, show
+from .common import Grid, button, combo, confirm, form, message, ribbon, show
 
 PERIOD_NODE = Qt.ItemDataRole.UserRole
 TRADE_NODE = Qt.ItemDataRole.UserRole + 1
@@ -65,25 +68,21 @@ class Analytics(QWidget):
         self.included = None
         self.data = []
         self.curve = []
-        self.day_values = []
-        self.day_metrics = {}
         self.summary_context = None
         self.mode = combo([("Realized · 已实现", "realized"), ("MTM · 逐日盯市", "mtm")])
-        self.daily_grid = Grid(
-            (
-                "账本日",
-                "期初净值",
-                "期末净值",
-                "已实现净盈亏",
-                "盯市盈亏",
-                "期初浮动",
-                "期末浮动",
-                "净资金流",
-                "其他权益",
-                "对账差额",
-                "估值完整性",
-            )
-        )
+        self.snapshot = None
+        self.snapshot_scope = None
+        self.pending_export = False
+        self.export_button = button("导出看板 Excel", self.export_current)
+        self.export_button.setEnabled(False)
+        self.grouping = combo([("日度", "日"), ("自然周", "周"), ("月度", "月"), ("年度", "年")])
+        self.grouping.setCurrentIndex(self.grouping.findData(period or "周"))
+        self.daily_grid = Grid(tuple(label for label, _ in DAILY_COLUMNS))
+        self.period_grid = Grid(tuple(label for label, _ in PERIOD_COLUMNS))
+        self.trend = pg.PlotWidget()
+        self.trend.setMinimumHeight(145)
+        self.trend.setMaximumHeight(205)
+        self.trend.hide()
         self.chart = pg.PlotWidget()
         self.chart.showGrid(x=False, y=True, alpha=0.16)
         self.chart.setMinimumHeight(260)
@@ -110,6 +109,7 @@ class Analytics(QWidget):
                     button("编辑总结 / 归档", self.edit_period),
                     button("进入下一日", self.next_day),
                     self.mode,
+                    self.export_button,
                 )
             )
         else:
@@ -120,6 +120,8 @@ class Analytics(QWidget):
                     button("清除筛选", self.clear_filters),
                     self.view,
                     self.mode,
+                    self.grouping,
+                    self.export_button,
                 )
             )
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -127,12 +129,15 @@ class Analytics(QWidget):
         self.detail_tabs = QTabWidget()
         self.detail_tabs.addTab(self.tree if period else self.chart, "周期归档" if period else "交易图表")
         self.detail_tabs.addTab(self.daily_grid, "逐日净值与对账")
+        self.detail_tabs.addTab(self.period_grid, "周期统计")
         split.addWidget(self.detail_tabs)
         split.setSizes([320, 790])
+        layout.addWidget(self.trend)
         layout.addWidget(split)
         self.day.dateChanged.connect(lambda _: self.refresh())
         self.view.currentIndexChanged.connect(lambda _: self.plot())
         self.mode.currentIndexChanged.connect(self.change_mode)
+        self.grouping.currentIndexChanged.connect(self.render_periods)
         self.start = self.end = None
 
     def scope(self):
@@ -207,9 +212,15 @@ class Analytics(QWidget):
         self.curve = []
         self.metrics.fill([])
         self.daily_grid.fill([])
+        self.period_grid.fill([])
+        self.trend.hide()
+        self.snapshot = None
+        self.snapshot_scope = None
+        self.export_button.setEnabled(False)
         self.summary_context = None
         self.heading.setText("请先创建账户并登记交易。")
         if not accounts:
+            self.pending_export = False
             self.plot() if not self.period else self.tree.clear()
             return
         if self.host.reporting.large_scope(accounts) or self.period == "年":
@@ -233,9 +244,12 @@ class Analytics(QWidget):
         archive = None
         errors = []
         data, curve, beginning, metrics = [], [], ZERO, {}
-        values, subtotal = [], period_summary([])
+        values = []
         valuation_error = ""
-        realized = (None, None)
+        campaign_error = ""
+        curve_error = ""
+        activity = ()
+        as_of = self.host.store.timestamp()
         try:
             if task:
                 task.report(0, 3, "正在准备逐日净值")
@@ -243,41 +257,56 @@ class Analytics(QWidget):
         except ValueError as exc:
             valuation_error = str(exc)
         with report.db.read() as conn:
+            identities = [
+                get(conn, "SELECT name,zone,currency FROM accounts WHERE id=?", (key,)) for key in accounts
+            ]
             if task:
                 task.report(1, 3, "正在汇总交易")
             if not valuation_error:
-                values, subtotal = report.valuations(accounts, start, end, target, conn=conn)
+                values, _ = report.valuations(accounts, start, end, target, conn=conn)
             if self.period:
                 archive = report.archive_entries(accounts[0], start, end)
             try:
                 data = report.campaign_rows(accounts, start, end, target, filters)
                 metrics = report.report(data)
             except ValueError as exc:
-                errors.append(str(exc))
+                campaign_error = str(exc)
+                errors.append(campaign_error)
             try:
                 if task:
                     task.report(2, 3, "正在计算资金曲线")
                 beginning, curve, (amount, fraction), sharpe_value = report.curves(
-                    accounts, target, start, end, before=utc_ms(self.host.store.timestamp()) + 1
+                    accounts, target, start, end, before=utc_ms(as_of) + 1
                 )
                 metrics["资金余额"] = curve[-1][1] if curve else beginning
-                net = curve[-1][2] if curve else ZERO
-                realized = (net, realized_return(net, beginning))
                 metrics["已实现盈亏最大回撤"] = amount
                 metrics["已实现盈亏回撤率"] = fraction
                 metrics["夏普（有活动日）"] = sharpe_value
             except ValueError as exc:
-                errors.append(str(exc))
+                curve_error = str(exc)
+                errors.append(curve_error)
+                activity = report.activity_days(conn, accounts, start, end, utc_ms(as_of) + 1)
         return (
             data,
             curve,
             beginning,
             metrics,
             archive,
-            values,
-            subtotal,
             valuation_error,
-            realized,
+            assemble(
+                identities,
+                start,
+                end,
+                target,
+                filters,
+                as_of,
+                values,
+                curve,
+                data,
+                (valuation_error, campaign_error, curve_error),
+                activity,
+                beginning=beginning if not curve_error else None,
+            ),
         ), "；".join(dict.fromkeys(errors))
 
     def show_scope(self, scope, version, result):
@@ -287,6 +316,7 @@ class Analytics(QWidget):
         accounts, start, end, target, filters = scope
         payload, error = result
         if payload is None:
+            self.pending_export = False
             self.heading.setText(error)
             self.plot() if not self.period else self.tree.clear()
             return
@@ -296,21 +326,23 @@ class Analytics(QWidget):
             self.beginning,
             metrics,
             archive,
-            self.day_values,
-            self.day_metrics,
             valuation_error,
-            realized,
+            self.snapshot,
         ) = payload
+        self.snapshot_scope = scope
         for name, metric, context in self.host.plugins.analysis_handlers("metric", self.data):
             try:
                 metrics[name] = metric(context)
             except Exception:
                 metrics[name] = "计算失败"
-        currency = target or self.host.account_record().get("currency", "")
-        status = f"计价币 {currency}    ·    已关闭交易 {len(self.data)} 笔"
+        currency = self.snapshot.currency
+        bounds_text = f"{start or '不限'} 至 {end or '不限'}"
+        ledger_text = "、".join(f"{name}（{zone}）" for name, zone in self.snapshot.accounts)
+        status = (
+            f"{bounds_text}    ·    计价币 {currency}    ·    已关闭交易 {len(self.data)} 笔\n{ledger_text}"
+        )
         if self.period:
             saved = self.host.reporting.period(accounts[0], self.period, self.day.date().toPython())
-            status = f"{start} 至 {end}    ·    " + status
             if self.period == "日":
                 settings = self.host.store.setting("calendar", {})
                 status += (
@@ -329,30 +361,20 @@ class Analytics(QWidget):
             status += "\n完整主单或资金统计 · " + error
         if valuation_error:
             status += "\n逐日净值 · " + valuation_error
-        self.summary_context = status, metrics, realized
-        keys = (
-            "day",
-            "opening_equity",
-            "closing_equity",
-            "realized",
-            "mtm",
-            "opening_unrealized",
-            "closing_unrealized",
-            "net_cash",
-            "other_equity",
-            "reconciliation",
-        )
+        self.summary_context = status, metrics
         self.daily_grid.fill(
             [
-                (
-                    *[row[key] if row[key] is not None else "N/A" for key in keys],
-                    "；".join(row["issues"]) if row["issues"] else "完整",
-                )
-                for row in self.day_values
+                tuple(row[key] if row[key] is not None else "N/A" for _, key in DAILY_COLUMNS)
+                for row in self.snapshot.daily
             ],
             sort=False,
         )
+        self.render_periods()
         self.render_metrics()
+        self.export_button.setEnabled(True)
+        if self.pending_export:
+            self.pending_export = False
+            self.export_current()
         self.host.store.emit("statistics_updated", accounts=accounts, count=len(self.data))
 
     def change_mode(self):
@@ -362,22 +384,21 @@ class Analytics(QWidget):
     def render_metrics(self):
         if self.summary_context is None:
             return
-        status, metrics, realized = self.summary_context
-        subtotal = self.day_metrics
-        mode = self.mode.currentData()
-        mtm = mode == "mtm"
+        status, metrics = self.summary_context
+        subtotal = self.snapshot.summarize(self.snapshot.daily, self.snapshot.campaigns)
+        mtm = self.mode.currentData() == "mtm"
         name = "MTM · 逐日盯市" if mtm else "Realized · 已实现（含已入账当日成交）"
-        requested_end = self.selected_scope()[2]
-        completed = requested_end and self.day_values and self.day_values[-1]["day"] == requested_end
-        if not mtm and not completed:
-            subtotal = {**subtotal, "realized": realized[0], "realized_return": realized[1]}
+        requested_end = self.snapshot.end
+        valuation_status = subtotal["status"]
         if not subtotal["count"]:
             coverage = "范围内无已结日快照"
         else:
             coverage = f"已结 {subtotal['count']} 日 · {subtotal['incomplete']} 日估值或对账不完整"
-            if requested_end and self.day_values[-1]["day"] < requested_end:
+            last_settled = next(row["day"] for row in reversed(self.snapshot.daily) if row["settled"])
+            if requested_end and last_settled < requested_end:
                 coverage += " · 周期后续日期尚未结日"
-        self.heading.setText(f"{name}    ·    {coverage}\n{status}")
+        self.heading.setText(f"{name}    ·    {coverage}\n{status}\n估值状态 {valuation_status}")
+        self.render_trend(mtm)
         summary_fields = [
             ("期间盯市盈亏", "mtm") if mtm else ("期间已实现净盈亏", "realized"),
             ("期间盯市收益率", "mtm_return") if mtm else ("期间已实现收益率", "realized_return"),
@@ -406,6 +427,70 @@ class Analytics(QWidget):
             for label, value in metrics.items()
         )
         self.metrics.fill(scores, sort=False)
+
+    def render_periods(self):
+        if self.snapshot is None:
+            return
+        self.period_grid.fill(
+            [
+                tuple(row[key] if row[key] is not None else "N/A" for _, key in PERIOD_COLUMNS)
+                for row in self.snapshot.periods(self.grouping.currentData())
+            ],
+            sort=False,
+        )
+
+    def render_trend(self, mtm):
+        self.trend.clear()
+        rows = tuple(row for row in self.snapshot.daily if row["settled"] or not mtm)
+        self.trend.setVisible(bool(rows))
+        if not rows:
+            return
+        key = "closing_equity" if mtm else "cumulative"
+        title = "MTM 日终净值" if mtm else "累计已实现盈亏"
+        self.trend.setBackground("#ffffff" if self.host.light else "#151e2e")
+        self.trend.setTitle(f"{title} · {self.snapshot.currency}", color="#5f83ad", size="11pt")
+        step = max(1, (len(rows) + 7) // 8)
+        self.trend.getAxis("bottom").setTicks(
+            [[(i, str(row["day"])) for i, row in enumerate(rows) if i % step == 0]]
+        )
+        values = [float(row[key]) if row[key] is not None else float("nan") for row in rows]
+        if any(row[key] is not None for row in rows):
+            self.trend.plot(
+                list(range(len(rows))),
+                values,
+                connect="finite",
+                pen=pg.mkPen("#5895ed", width=2),
+                symbol="o" if len(rows) < 40 else None,
+            )
+
+    def export_current(self):
+        if self.snapshot is None or self.snapshot_scope != self.selected_scope():
+            if self.selected_scope()[0]:
+                self.pending_export = True
+                if self.scope_task is None:
+                    self.refresh()
+            return
+        snapshot, grouping = self.snapshot, self.grouping.currentData()
+        filename = f"周期统计-{datetime.now(self.host.zone()):%Y%m%d-%H%M%S}.xlsx"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存看板 Excel",
+            str(self.host.directory("exports") / filename),
+            "Excel (*.xlsx)",
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if path:
+            dest = Path(path)
+            if dest.suffix.lower() != ".xlsx":
+                dest = dest.with_suffix(".xlsx")
+            self.host.background(
+                "导出看板 Excel",
+                lambda task: export_dashboard_xlsx(dest, snapshot, grouping, task=task),
+                lambda count: message(self, "导出完成", f"{dest}\n每日明细 {count} 行"),
+                modal=True,
+                with_task=True,
+                cancellable=True,
+            )
 
     def archive_tree(self, archive, start, end):
         entries, saved = archive

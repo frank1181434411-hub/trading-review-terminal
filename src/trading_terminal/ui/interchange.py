@@ -361,7 +361,8 @@ class Interchange(QWidget):
 
     def export(self, current=False, image_mode="auto"):
         if current:
-            accounts, start, end, currency, filters = self.host.dashboard.selected_scope()
+            self.host.dashboard.export_current()
+            return
         else:
             scope = self.scope("Excel 导出范围")
             if not scope:

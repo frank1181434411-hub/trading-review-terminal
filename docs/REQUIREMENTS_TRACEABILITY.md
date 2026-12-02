@@ -103,3 +103,14 @@
 | 旧账本和可逆迁移 | Alembic 0008 | 0007 隔离账本、旧快照及设置保留、降回 0007 |
 
 专项验收见 `test_valuations_stage5.py`，计算口径见 [第五阶段计算说明](PERIOD_VALUATIONS.md)。
+
+
+## 第六阶段
+
+| 需求 | 实现 | 验证 |
+| --- | --- | --- |
+| 同源看板、周期分组及缺失估值断线 | `dashboard_report.py`、`ui/analytics.py` | 跨月自然周、累计已实现、未结日、无标价、补录和历史更正 |
+| 当前看板三表 Excel | `excel.py`、`ui/analytics.py` | Qt 点击导出，逐行核对看板和工作簿 |
+| Excel 原生类型和文件安全 | `excel.py` | 真实零值、原生日期、空值、空报表、同名保护、注入写盘失败 |
+
+适用口径见 [使用指南](USER_GUIDE.md)，验收见 `tests/test_dashboard_stage6.py`。数据库版本维持 0008。

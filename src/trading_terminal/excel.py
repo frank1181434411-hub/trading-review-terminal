@@ -270,3 +270,89 @@ def export_xlsx(
         staged.rename(path)
     reporting.store.emit("data_exported", path=str(path), count=len(records))
     return len(records)
+
+
+def export_dashboard_xlsx(path, report, grouping, *, task=None):
+    """Export the displayed dashboard snapshot without querying the live ledger."""
+    import os
+    from datetime import date
+
+    from .dashboard_report import DAILY_COLUMNS, PERIOD_COLUMNS, SUMMARY_COLUMNS
+
+    path = Path(path)
+    if path.suffix.lower() != ".xlsx":
+        raise ValueError("看板报表须保存为 .xlsx")
+    if path.exists():
+        raise FileExistsError(f"目标文件已存在 {path}")
+    task = task or Task()
+    book = Workbook()
+    overview = book.active
+    overview.title = "汇总"
+    append(overview, ("项目", "结果"))
+    details = report.summarize(report.daily, report.campaigns)
+    scope = (
+        ("账户", "、".join(name for name, _ in report.accounts)),
+        ("账本时区", "、".join(f"{name} · {zone}" for name, zone in report.accounts)),
+        ("范围开始（空白为不限）", report.start),
+        ("范围结束（空白为不限）", report.end),
+        ("实际首日", report.daily[0]["day"] if report.daily else None),
+        ("实际末日", report.daily[-1]["day"] if report.daily else None),
+        ("计价币", report.currency),
+        ("统计截止 UTC", report.as_of),
+        ("周期分组", grouping),
+        ("主单筛选", "；".join(f"{name}={value}" for name, value in report.filters) or "全部"),
+        ("统计口径", "Realized 含当日入账成交；MTM、净值及资金流按已结日；交易维度筛选用于主单指标"),
+        ("估值状态", details["status"]),
+    )
+    for label, value in scope:
+        append(overview, (label, value))
+    for label, key in SUMMARY_COLUMNS:
+        append(overview, (label, details[key]))
+    for index, reason in enumerate(dict.fromkeys(filter(None, report.errors)), 1):
+        append(overview, (f"数据说明 {index}", reason))
+
+    for name, columns, data in (
+        ("周期统计", PERIOD_COLUMNS, report.periods(grouping)),
+        ("每日明细", DAILY_COLUMNS, report.daily),
+    ):
+        sheet = book.create_sheet(name)
+        append(sheet, (label for label, _ in columns))
+        for index, item in enumerate(data, 1):
+            if index == 1 or index % 250 == 0:
+                task.report(index, len(data), f"正在填写{name}")
+            append(sheet, (item[key] for _, key in columns))
+    for sheet in book:
+        sheet.freeze_panes = "B2"
+        if sheet is not overview:
+            sheet.auto_filter.ref = sheet.dimensions
+        for cell in sheet[1]:
+            cell.font = Font(color="FFFFFF", bold=True)
+            cell.fill = PatternFill("solid", fgColor="21465B")
+            width = 54 if cell.value == "估值状态" else 22
+            sheet.column_dimensions[get_column_letter(cell.column)].width = width
+        for row in sheet.iter_rows(min_row=2):
+            for cell in row:
+                if isinstance(cell.value, date):
+                    cell.number_format = "yyyy-mm-dd"
+                elif cell.data_type == "n" and isinstance(cell.value, float):
+                    cell.number_format = "#,##0.00########;[Red](#,##0.00########);0.00"
+    overview.column_dimensions["A"].width = 32
+    overview.column_dimensions["B"].width = 84
+    from openpyxl.styles import Alignment
+
+    for row in overview.iter_rows(min_row=2, min_col=2, max_col=2):
+        cell = row[0]
+        if isinstance(cell.value, str) and len(cell.value) > 42:
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            overview.row_dimensions[cell.row].height = 32
+    task.report(0, 0, "正在保存看板 Excel")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".dashboard-", dir=path.parent) as folder:
+        staged = Path(folder) / path.name
+        book.save(staged)
+        task.commit_boundary()
+        if os.name == "nt":
+            staged.rename(path)
+        else:
+            os.link(staged, path)
+    return len(report.daily)

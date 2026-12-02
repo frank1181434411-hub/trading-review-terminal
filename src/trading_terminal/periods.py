@@ -328,6 +328,22 @@ class Reporting:
                     saved.append({**record, "first": first, "last": last})
         return [entries[key] for key in sorted(entries)], saved
 
+    def activity_days(self, conn, accounts, start, end, before):
+        """Locate booked days for which the monetary series could not be produced."""
+        days = set()
+        for account in accounts:
+            zone = ZoneInfo(get(conn, "SELECT zone FROM accounts WHERE id=?", (account,))["zone"])
+            lower = utc_ms(datetime.combine(start, time.min, tzinfo=zone)) if start else -(2**63)
+            for (stamp,) in conn.execute(
+                """SELECT DISTINCT e.timestamp_utc_ms FROM executions e JOIN trades t ON t.id=e.trade_id
+                   WHERE t.account_id=? AND t.deleted=0 AND e.timestamp_utc_ms>=? AND e.timestamp_utc_ms<?""",
+                (account, lower, before),
+            ):
+                day = local_day(stamp, zone)
+                if end is None or day <= end:
+                    days.add(day)
+        return days
+
     def valuations(self, accounts, start=None, end=None, target=None, *, conn=None):
         items = self.store.daily.range(accounts, start, end, target, conn=conn)
         return (items, period_summary(items)) if items is not None else ([], period_summary([]))
