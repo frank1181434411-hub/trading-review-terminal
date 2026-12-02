@@ -1,5 +1,5 @@
-from dataclasses import asdict, dataclass
-from decimal import Decimal
+from dataclasses import asdict, dataclass, replace
+from decimal import Decimal, localcontext
 from math import sqrt
 from statistics import stdev
 
@@ -30,6 +30,9 @@ class Result:
     slippage: Decimal = ZERO
     swap: Decimal = ZERO
     adjustment: Decimal = ZERO
+    rebate: Decimal = ZERO
+    maximum_risk: Decimal | None = None
+    max_r: Decimal | None = None
     opened: str | None = None
     closed: str | None = None
     seconds: int | None = None
@@ -42,15 +45,78 @@ class Result:
         }
 
 
+@dataclass(frozen=True)
+class Posting:
+    timestamp: str
+    execution_id: int | None
+    gross: Decimal
+    net: Decimal
+    amounts: dict
+    remaining: Decimal
+    average: Decimal
+    platform_pnl: Decimal | None
+    platform_difference: Decimal | None
+    original_costs: dict
+
+
+class MissingHistoricalRate(ValueError):
+    pass
+
+
+def posting_net(amounts):
+    return (
+        amounts["gross"]
+        - amounts["fee"]
+        - amounts["commission"]
+        - amounts["tax"]
+        + amounts["swap"]
+        + amounts["rebate"]
+        + amounts["adjustment"]
+    )
+
+
+def round_posting(amounts, terms, original):
+    return {name: value if name in original else rounded(value, terms) for name, value in amounts.items()}
+
+
+def rounded(value, terms):
+    digits = terms.get("money_decimals")
+    if digits is None:
+        return value
+    mode = terms.get("money_rounding") or "ROUND_HALF_UP"
+    if type(digits) is not int or not 0 <= digits <= 12 or mode not in {"ROUND_HALF_UP", "ROUND_HALF_EVEN"}:
+        raise ValueError("金额舍入必须配置 0–12 位小数和受支持的舍入方式")
+    with localcontext() as context:
+        context.prec = max(context.prec, value.adjusted() + digits + 3)
+        return value.quantize(Decimal(1).scaleb(-digits), rounding=mode)
+
+
 def calculate(legs, direction, factor, initial_risk=None, added_risk=None, *, exchange=None):
+    result, postings = post_executions(legs, direction, factor)
+    if exchange is not None:
+        result = translated(result, postings, lambda event: exchange(event.timestamp))
+    set_risk_ratios(result, result.net, initial_risk, None)
+    if result.r is not None:
+        extra = number(added_risk or 0)
+        if extra < 0:
+            raise ValueError("追加风险不得为负")
+        result.total_r = result.net / (number(initial_risk) + extra)
+    events = []
+    for event in postings:
+        rate = exchange(event.timestamp) if exchange is not None and event.net else 1
+        events.append((event.timestamp, event.net * rate))
+    return result, events
+
+
+def post_executions(legs, direction, factor):
     factor = number(factor)
     if factor <= 0 or direction not in {-1, 1}:
         raise ValueError("方向和合约数量系数无效")
     result = Result()
-    events = []
-    bought = sold = in_value = out_value = ZERO
+    postings = []
+    bought = sold = in_value = out_value = basis = ZERO
     for leg in legs:
-        time = leg["timestamp"]
+        timestamp = leg["timestamp"]
         qty, price = number(leg["qty"]), number(leg["price"])
         if qty <= 0 or price <= 0:
             raise ValueError("价格与数量必须为正")
@@ -59,56 +125,141 @@ def calculate(legs, direction, factor, initial_risk=None, added_risk=None, *, ex
         realized = ZERO
         if leg["side"] == "open":
             if result.opened is None:
-                result.opened = time
+                result.opened = timestamp
                 result.first_entry = price
-            result.average = (
-                price if not result.qty else (result.average * result.qty + price * qty) / (result.qty + qty)
-            )
+            basis += price * qty
             result.qty += qty
+            result.average = basis / result.qty
             bought += qty
             in_value += price * qty
         elif leg["side"] == "close":
             if qty > result.qty:
                 raise ValueError("平仓数量超过剩余持仓")
-            realized = direction * (price - result.average) * qty * factor
+            released = basis if qty == result.qty else basis * qty / result.qty
+            realized = direction * (price * qty - released) * factor
+            basis -= released
             sold += qty
             out_value += price * qty
             result.qty -= qty
             if not result.qty:
-                result.closed = time
-                result.seconds = int((as_utc(time) - as_utc(result.opened)).total_seconds())
+                result.closed = timestamp
+                result.seconds = int((as_utc(timestamp) - as_utc(result.opened)).total_seconds())
         else:
             raise ValueError("成交类型无效")
 
-        fee, spread, swap, adjustment = (
-            number(leg.get(key, 0)) for key in ("fee", "spread", "swap", "adjustment")
-        )
-        slip = execution_slippage(leg, direction, factor)
-        tax = number(leg.get("tax") or 0)
-        commission = number(leg.get("commission") or 0)
-        if exchange is not None and any((realized, fee, spread, slip, swap, adjustment, tax, commission)):
-            rate = exchange(time)
-            realized, fee, spread, slip, swap, adjustment, tax, commission = (
-                amount * rate for amount in (realized, fee, spread, slip, swap, adjustment, tax, commission)
+        snapshot = leg.get("snapshot") or {}
+        terms = snapshot.get("contract") or {}
+        external = leg.get("platform_pnl")
+        external = number(external) if external not in (None, "") else None
+        difference = None
+        amounts = {
+            key: number(leg.get(key) or 0)
+            for key in ("fee", "tax", "commission", "spread", "swap", "adjustment", "rebate")
+        }
+        amounts["slippage"] = execution_slippage(leg, direction, factor)
+        quote_fx = snapshot.get("quote_fx")
+        if quote_fx:
+            if quote_fx.get("rate") is None:
+                raise MissingHistoricalRate("缺少报价币至结算币的历史汇率")
+            quote_rate = number(quote_fx["rate"])
+            realized *= quote_rate
+            if leg.get("reference") not in (None, "") and not leg.get("manual_slippage"):
+                amounts["slippage"] *= quote_rate
+        amounts["gross"] = realized
+        original = snapshot.get("original_costs") or {}
+        amounts = round_posting(amounts, terms, original.get("amounts", {}))
+        if leg["side"] == "close" and external is not None and terms and snapshot.get("platform_currency"):
+            if snapshot["platform_currency"] == terms["currency"]:
+                difference = external - amounts["gross"]
+            elif snapshot["platform_currency"] == (fx := snapshot.get("fx") or {}).get("target") and fx.get(
+                "rate"
+            ):
+                difference = external - amounts["gross"] * number(fx["rate"])
+        net = posting_net(amounts)
+        for key, value in amounts.items():
+            setattr(result, key, getattr(result, key) + value)
+        result.net += net
+        postings.append(
+            Posting(
+                timestamp,
+                leg.get("id"),
+                amounts["gross"],
+                net,
+                amounts,
+                result.qty,
+                result.average,
+                external,
+                difference,
+                original,
             )
-        result.fee += fee
-        result.tax += tax
-        result.commission += commission
-        result.spread += spread
-        result.slippage += slip
-        result.swap += swap
-        result.adjustment += adjustment
-        result.gross += realized
-        delta = realized - fee - tax - commission + swap + adjustment
-        result.net += delta
-        events.append((time, delta))
+        )
     result.entry = ratio(in_value, bought) or ZERO
     result.opened_qty = bought
     result.exit = ratio(out_value, sold) or ZERO
-    if initial_risk is not None and number(initial_risk) > 0:
-        result.r = result.net / number(initial_risk)
-        result.total_r = result.net / (number(initial_risk) + number(added_risk or 0))
-    return result, events
+    return result, postings
+
+
+def converted_amounts(event, rate, base=None):
+    original = event.original_costs
+    exact = original.get("amounts", {}) if original.get("source") == base else {}
+    return {
+        name: number(exact[name]) if name in exact else amount * rate
+        for name, amount in event.amounts.items()
+    }
+
+
+def translated(result, postings, rate_for, base=None, presentation_for=None):
+    amounts = (
+        "gross",
+        "net",
+        "fee",
+        "tax",
+        "commission",
+        "spread",
+        "slippage",
+        "swap",
+        "adjustment",
+        "rebate",
+    )
+    totals = dict.fromkeys(amounts, ZERO)
+    for event in postings:
+        if not any(event.amounts.values()):
+            continue
+        rate = rate_for(event)
+        if rate is None:
+            raise MissingHistoricalRate("缺少有效历史汇率，请核实并更正成交快照")
+        rate = number(rate)
+        if rate <= 0:
+            raise ValueError("历史汇率必须为正")
+        converted = converted_amounts(event, rate, base)
+        presentation = presentation_for(event) if presentation_for else 1
+        for key in amounts:
+            totals[key] += (posting_net(converted) if key == "net" else converted[key]) * presentation
+    return replace(result, **totals)
+
+
+def set_risk_ratios(result, net, initial, maximum):
+    initial = number(initial) if initial is not None else ZERO
+    result.r = ratio(net, initial) if initial > 0 and net is not None else None
+    result.maximum_risk = maximum
+    result.max_r = ratio(net, maximum) if maximum is not None and maximum > 0 and net is not None else None
+    result.total_r = result.max_r
+
+
+def stop_exposure(direction, factor, average, qty, stop):
+    if stop in (None, "") or not qty:
+        return None
+    level = number(stop)
+    if level <= 0:
+        raise ValueError("止损必须为正")
+    return max(ZERO, direction * (average - level)) * qty * number(factor)
+
+
+def return_on_equity(net, opening_equity):
+    if net is None or opening_equity in (None, ""):
+        return None
+    denominator = number(opening_equity)
+    return number(net) / denominator if denominator > 0 else None
 
 
 def unrealized(result, price, direction, factor):

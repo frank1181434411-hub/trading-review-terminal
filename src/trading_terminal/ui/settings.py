@@ -478,8 +478,8 @@ class Funds(QWidget):
             message(
                 self,
                 "每日净值快照",
-                f"资金余额 {show(balance)}\n浮动盈亏 {show(floating) if floating is not None else '行情不可用'}"
-                f"\n账户净值 {show(equity) if equity is not None else '行情不可用'}",
+                f"资金余额 {show(balance)}\n浮动盈亏 {show(floating) if floating is not None else '缺少可信行情或历史汇率'}"
+                f"\n账户净值 {show(equity) if equity is not None else '缺少可信行情或历史汇率'}",
             )
 
         self.host.background(

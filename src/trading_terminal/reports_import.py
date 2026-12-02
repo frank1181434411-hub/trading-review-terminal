@@ -123,6 +123,8 @@ def parse_mt4_report(path, zone):
                         "tax": str(-number(tax or 0)),
                         "swap": str(number(swap or 0)),
                         "platform_pnl": str(number(profit)),
+                        "platform_currency": "account",
+                        "cost_currency": "account",
                     },
                 )
             )

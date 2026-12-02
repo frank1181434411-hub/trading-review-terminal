@@ -43,6 +43,8 @@ def fetch_deals(start, end, path, task):
         with MetaTrader(path) as provider:
             rows = list(executions(provider.deals(start, end), provider.api, task))
             account = provider.request("account_info")
+            for row in rows:
+                row.update(cost_currency=account.currency, platform_currency=account.currency)
             return f"MT5 / {account.server} / {account.login}", rows
     finally:
         TERMINAL_LOCK.release()

@@ -216,7 +216,7 @@ def test_failure_rolls_back_and_copy_restore_upgrades(tmp_path, monkeypatch):
         assert recovery.exists()
         with db.read() as restored:
             assert restored.execute("SELECT name FROM accounts").fetchone() == ("旧账号",)
-            assert restored.execute("SELECT version_num FROM alembic_version").fetchone() == ("0006",)
+            assert restored.execute("SELECT version_num FROM alembic_version").fetchone() == ("0007",)
         corrupt = tmp_path / "corrupt.sqlite3"
         corrupt.write_bytes(b"invalid")
         with pytest.raises(sqlite3.DatabaseError):

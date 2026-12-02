@@ -2,8 +2,9 @@ import json
 from collections import deque
 from datetime import date, time
 
-from .finance import ZERO, calculate, number
-from .timebase import in_zone, project_instants, utc_ms
+from .execution_terms import historical_fx
+from .finance import ZERO, number
+from .timebase import in_zone, utc_ms
 
 
 def currency_code(code):
@@ -17,18 +18,8 @@ def dated_rate(conn, source, target, day):
     if day is None:
         return None
     day = date.fromisoformat(day) if isinstance(day, str) else day
-    row = conn.execute(
-        """SELECT source,rate FROM fx_rates
-        WHERE ((source=? AND target=?) OR (source=? AND target=?)) AND day<=?
-        ORDER BY day DESC, source=? DESC LIMIT 1""",
-        (source, target, target, source, day.isoformat(), source),
-    ).fetchone()
-    if row:
-        rate = number(row[1])
-        if rate <= 0:
-            raise ValueError(f"历史汇率无效 {source}/{target}")
-        return rate if row[0] == source else 1 / rate
-    return None
+    rate = historical_fx(conn, source, target, day)["rate"]
+    return number(rate) if rate is not None else None
 
 
 def convert_points(points, point_size, qty, factor):
@@ -39,15 +30,17 @@ def convert_points(points, point_size, qty, factor):
     return difference, difference * quantity * contract
 
 
-def monetary_cost(value, unit, qty, factor, point_size=None):
+def monetary_cost(value, unit, qty, factor, point_size=None, tick_size=None):
     value = number(value or 0)
     if unit == "money" or not value:
         return value
     if unit == "difference":
-        return value * number(qty) * number(factor)
+        return convert_points(value, 1, qty, factor)[1]
     if unit == "points" and point_size not in (None, ""):
         return convert_points(value, point_size, qty, factor)[1]
-    raise ValueError("Points 换算需要在品种设置填写每 Point 的价格差")
+    if unit == "ticks" and tick_size not in (None, ""):
+        return convert_points(value, tick_size, qty, factor)[1]
+    raise ValueError("单位换算需要成交快照中的 Tick 或 Point 价格差")
 
 
 def configured_costs(specs, default_fee, data, factor, earlier, session_day):
@@ -94,10 +87,13 @@ def configured_costs(specs, default_fee, data, factor, earlier, session_day):
     return {"fee": fee, "commission": commission, "tax": tax}
 
 
-def opening_equity(conn, trade, opened, rate):
-    """Use realized equity only when the account had no other outstanding position."""
+def opening_equity(conn, trade, opened, store):
+    """Use booked cash plus contemporaneous marks for earlier open positions."""
+    from .ledger_finance import AccountLedger
+    from .store import get
+
     account = trade["account_id"]
-    opened = utc_ms(opened)
+    instant = utc_ms(opened)
     if conn.execute(
         """SELECT 1 FROM cash WHERE account_id=? AND timestamp_utc_ms IS NULL
          UNION ALL SELECT 1 FROM executions e INDEXED BY executions_utc CROSS JOIN trades t ON t.id=e.trade_id
@@ -105,46 +101,36 @@ def opening_equity(conn, trade, opened, rate):
         (account, account),
     ).fetchone():
         return None
+    base = get(conn, "SELECT id,initial,currency,zone FROM accounts WHERE id=?", (account,))
     if conn.execute(
         """SELECT 1 FROM executions e INDEXED BY executions_utc CROSS JOIN trades t ON e.trade_id=t.id
         WHERE t.account_id=? AND t.id<>? AND t.deleted=0 AND e.side='open' AND e.timestamp_utc_ms<?
         AND (t.closed_utc_ms IS NULL OR t.closed_utc_ms>=?) LIMIT 1""",
-        (account, trade["id"], opened, opened),
+        (account, trade["id"], instant, instant),
     ).fetchone():
-        return None
-    base = conn.execute("SELECT initial,currency,zone FROM accounts WHERE id=?", (account,)).fetchone()
-    from zoneinfo import ZoneInfo
+        from datetime import datetime, time
 
-    zone = ZoneInfo(base[2])
-    balance = number(base[0])
+        local = in_zone(opened, base["zone"])
+        midnight = utc_ms(datetime.combine(local.date(), time.min, tzinfo=local.tzinfo))
+        balance, floating = AccountLedger(store)._valuation(
+            conn, base, opened, midnight, exclude_trade=trade["id"]
+        )
+        return balance + floating if balance is not None and floating is not None else None
+
+    balance = number(base["initial"])
     for (amount,) in conn.execute(
-        "SELECT amount FROM cash WHERE account_id=? AND timestamp_utc_ms<?", (account, opened)
+        "SELECT amount FROM cash WHERE account_id=? AND timestamp_utc_ms<?", (account, instant)
     ):
         balance += number(amount)
-    for key, raw, currency, direction, factor in conn.execute(
-        """SELECT id,result,currency,direction,factor FROM trades
-               WHERE account_id=? AND deleted=0 AND closed_utc_ms<?""",
-        (account, opened),
+    for raw, currency in conn.execute(
+        "SELECT result,currency FROM trades WHERE account_id=? AND deleted=0 AND closed_utc_ms<? AND id<>?",
+        (account, instant, trade["id"]),
     ):
-        try:
-            if currency == base[1]:
-                balance += number(json.loads(raw)["net"])
-                continue
-            cursor = conn.execute(
-                "SELECT * FROM executions WHERE trade_id=? ORDER BY timestamp_utc_ms,id", (key,)
-            )
-            names = [column[0] for column in cursor.description]
-            legs = [project_instants(dict(zip(names, row))) for row in cursor]
-            for leg in legs:
-                leg["manual_slippage"] = leg["execution_type"].endswith("|手动滑点")
-
-            def exchange(stamp):
-                return rate(currency, base[1], in_zone(stamp, zone).date(), conn=conn)
-
-            cash, _ = calculate(legs, direction, factor, exchange=exchange)
-            balance += cash.net
-        except ValueError:
+        cached = json.loads(raw)
+        value = cached.get("account_net", cached.get("net") if currency == base["currency"] else None)
+        if value is None:
             return None
+        balance += number(value)
     return balance
 
 

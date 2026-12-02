@@ -18,8 +18,8 @@ def test_planned_metrics():
 def test_manual_mark_and_review_derived_risk(ledger):
     store, account, _, instrument = ledger
     key = store.trade(account, instrument, -1)
-    store.execution(key, dict(timestamp=TIME, side="open", price=100, qty=2))
     store.review(key, 2, {"目标开仓价格": "100", "预设止损": "105", "预设止盈": "90", "计划仓位": "2"})
+    store.execution(key, dict(timestamp=TIME, side="open", price=100, qty=2))
     record, _ = store.details(key)
     result = json.loads(record["result"])
     assert result["risk"] == "100" and result["planned_ratio"] == "2"

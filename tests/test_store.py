@@ -41,6 +41,9 @@ def test_transfer_atomic_and_missing_fx(ledger):
     with pytest.raises(ValueError, match="汇率"):
         s.cash(account, TIME, "划转", 100, recipient=other)
     s.setting("rates", value={"CNY/USD": "0.15"})
+    with pytest.raises(ValueError, match="汇率"):
+        s.cash(account, TIME, "划转", 100, recipient=other)
+    s.save_rate("CNY", "USD", "2025-12-31", "0.15", "凭证")
     s.cash(account, TIME, "划转", 100, recipient=other)
     with s.db.read() as conn:
         result = conn.execute("SELECT amount,transfer FROM cash ORDER BY account_id").fetchall()

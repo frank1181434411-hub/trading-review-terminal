@@ -8,7 +8,9 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .accounting import configured_costs, currency_code, dated_rate, market_day, monetary_cost, opening_equity
-from .finance import ZERO, calculate, number, planned_risk
+from .execution_terms import booked_rate, contract, historical_fx, snapshot, validated_fx
+from .finance import ZERO, number, planned_risk, post_executions, rounded, set_risk_ratios
+from .ledger_finance import AccountLedger, maximum_exposure
 from .instrument_terms import contract_factor, positive_field, validate_specs
 from .review_fields import STAGES
 from .numeric import FieldError
@@ -162,6 +164,7 @@ class Store:
         except ValueError as exc:
             raise FieldError("currency", str(exc)) from exc
         specs = dict(specs or {})
+        rounded(ZERO, specs)
         if specs.get("quote"):
             try:
                 specs["quote"] = currency_code(specs["quote"])
@@ -293,6 +296,8 @@ class Store:
             )
             if not cursor.rowcount:
                 raise FieldError("opening_equity", "开仓净值基准已经固定")
+            self.audit_finance(conn, trade, "确认开仓净值", None, {"opening_equity": str(value)})
+            self.recalculate(trade, conn)
         self.emit("trade_updated", id=trade)
 
     def details(self, trade, conn=None):
@@ -304,6 +309,7 @@ class Store:
             conn.execute("SELECT * FROM executions WHERE trade_id=? ORDER BY timestamp_utc_ms,id", (trade,))
         )
         for leg in legs:
+            leg["snapshot"] = json.loads(leg["finance_snapshot"]) if leg["finance_snapshot"] else None
             leg["manual_slippage"] = leg["execution_type"].endswith("|手动滑点")
         return record, legs
 
@@ -316,20 +322,73 @@ class Store:
             record["factor"],
             *(plan.get(name) for name in ("目标开仓价格", "预设止损", "预设止盈", "计划仓位")),
         )
-        effective = number(record["locked_risk"] or record["initial_risk"] or 0) or risk
+        effective = number(record["locked_risk"] or 0) or None
         try:
             for leg in legs:
                 utc_ms(leg["timestamp"])
         except FieldError as exc:
             raise FieldError("timestamp", "该主单含未确认的历史时区，请先更正历史时间") from exc
-        result, _ = calculate(legs, record["direction"], record["factor"], effective, record["added_risk"])
-        value = {**result.payload(), "risk": effective, "planned_ratio": reward}
+        result, postings = post_executions(legs, record["direction"], record["factor"])
+        base = conn.execute("SELECT currency FROM accounts WHERE id=?", (record["account_id"],)).fetchone()[0]
         equity = record["opening_equity"]
         basis_time = record["basis_time"]
         if result.opened and not basis_time:
-            equity = equity if equity is not None else opening_equity(conn, record, result.opened, self.rate)
+            first = legs[0]
+            effective = number(record["initial_risk"] or 0) or None
+            if effective is None:
+                if risk is None:
+                    risk, _ = planned_risk(
+                        record["direction"],
+                        record["factor"],
+                        first["price"],
+                        first["stop"],
+                        None,
+                        first["qty"],
+                    )
+                fx = booked_rate(first, record["currency"], base)
+                quote_fx = (first["snapshot"] or {}).get("quote_fx")
+                quote_rate = number(quote_fx["rate"]) if quote_fx else 1
+                effective = risk * fx * quote_rate if risk is not None and fx is not None else None
+            equity = equity if equity is not None else opening_equity(conn, record, result.opened, self)
             basis_time = result.opened
-        locked = record["locked_risk"] or (str(effective) if result.opened and effective else None)
+        stops = rows(
+            conn.execute("SELECT * FROM risk_stops WHERE trade_id=? ORDER BY timestamp_utc_ms,id", (key,))
+        )
+        for stop in stops:
+            stop["snapshot"] = json.loads(stop["fx_snapshot"])
+        maximum = maximum_exposure(record, legs, postings, stops, effective, base)
+        account_amounts = [
+            AccountLedger.base_net(record, leg, posting, base)
+            for leg, posting in zip(legs, postings, strict=True)
+        ]
+        account_net = None if None in account_amounts else sum(account_amounts, ZERO)
+        changes = []
+        for leg, posting, converted in zip(legs, postings, account_amounts, strict=True):
+            payload = packed(
+                {
+                    "gross": posting.gross,
+                    "net": posting.net,
+                    "account_net": converted,
+                    "account_currency": base,
+                    "remaining": posting.remaining,
+                    "average": posting.average,
+                    "platform_difference": posting.platform_difference,
+                }
+            )
+            if leg["finance_result"] != payload:
+                changes.append((payload, leg["id"]))
+        if changes:
+            conn.executemany("UPDATE executions SET finance_result=? WHERE id=?", changes)
+        set_risk_ratios(result, account_net, effective, maximum)
+        value = {
+            **result.payload(),
+            "risk": effective,
+            "planned_ratio": reward,
+            "account_net": account_net,
+            "account_currency": base,
+            "entry_equity": equity,
+        }
+        locked = str(effective) if effective is not None else None
         conn.execute(
             """UPDATE trades SET closed=?,result=?,locked_risk=?,opening_equity=?,basis_time=?,
                closed_utc_ms=?,basis_time_utc_ms=? WHERE id=?""",
@@ -380,18 +439,151 @@ class Store:
             str(number(external_pnl)) if external_pnl not in (None, "") else None,
         )
         with self.using(conn) as db:
-            auto = data.get("source", "manual") == "manual" and any(
-                data.get(k) in (None, "") for k in ("fee", "commission", "tax")
+            previous_leg = (
+                get(db, "SELECT * FROM executions WHERE id=? AND trade_id=?", (key, trade)) if key else None
+            )
+            terms = get(
+                db,
+                """SELECT t.*,i.specs,i.market,i.multiplier,i.currency AS instrument_currency,
+                            a.fee AS account_fee,a.zone AS account_zone,a.currency AS account_currency
+                            FROM trades t JOIN instruments i ON i.id=t.instrument_id
+                            JOIN accounts a ON a.id=t.account_id WHERE t.id=?""",
+                (trade,),
+            )
+            current_specs = json.loads(terms["specs"])
+            fee_names = (
+                "fee_per_execution",
+                "commission_per_unit",
+                "tax_on_close",
+                "close_today_fee",
+                "close_prior_fee",
+            )
+            fee_defaults = {
+                "account_fee": terms["account_fee"],
+                **{name: current_specs[name] for name in fee_names if name in current_specs},
+            }
+            context = json.loads(terms["finance_terms"]) if terms["finance_terms"] else None
+            basis_ms = known_legacy_ms(terms["basis_time"])
+            if basis_ms is not None and utc_ms(values[0]) < basis_ms:
+                raise FieldError("timestamp", "早于开仓风险基准的成交需要先核实历史数据")
+            if not terms["basis_time"] and previous_leg is None and terms["disposition"] != "正常":
+                raise ValueError("未成交撤单或观察单需恢复为正常后才能录入成交")
+            if context is None and not terms["basis_time"] and not previous_leg and data["side"] == "open":
+                contract_terms = contract({**terms, "currency": terms["instrument_currency"]}, current_specs)
+                session = {
+                    name: current_specs[name]
+                    for name in ("zone", "calendar", "night_start", "night_end")
+                    if name in current_specs
+                }
+                context = {"contract": contract_terms, "session": session, "fee_defaults": fee_defaults}
+                db.execute(
+                    "UPDATE trades SET finance_terms=?,factor=?,currency=? WHERE id=?",
+                    (packed(context), contract_terms["factor"], contract_terms["currency"], trade),
+                )
+            contract_terms = (
+                context["contract"] if context else {"factor": terms["factor"], "currency": terms["currency"]}
+            )
+            saved = (
+                json.loads(previous_leg["finance_snapshot"])
+                if previous_leg and previous_leg["finance_snapshot"]
+                else None
+            )
+            fee_specs = {
+                **(context["session"] if context else {}),
+                **(context.get("fee_defaults", fee_defaults) if context else fee_defaults),
+            }
+            if previous_leg is None:
+                saved = snapshot(
+                    db,
+                    contract_terms,
+                    fee_specs,
+                    values[0],
+                    terms["account_currency"],
+                    terms["account_zone"],
+                    verified=bool(context and values[-2] == "manual"),
+                    provenance="成交录入时配置" if values[-2] == "manual" else "导入时配置，待核实",
+                    platform_currency=terms["account_currency"]
+                    if data.get("platform_currency") == "account"
+                    else currency_code(data["platform_currency"])
+                    if data.get("platform_currency")
+                    else None,
+                )
+            elif saved and saved["fx"]["source"] != saved["fx"]["target"]:
+                if (
+                    in_zone(values[0], saved["account_zone"]).date().isoformat()
+                    != saved["fx"]["requested_day"]
+                ):
+                    raise FieldError("timestamp", "跨币种成交更改记账日期须使用历史参数修正")
+            if previous_leg is not None and saved and "platform_currency" in data:
+                supplied = data["platform_currency"]
+                saved["platform_currency"] = currency_code(supplied) if supplied else None
+            if previous_leg is not None and "source" not in data:
+                values = (*values[:-3], previous_leg["external_id"], previous_leg["source"], values[-1])
+            if (
+                previous_leg is not None
+                and previous_leg["platform_pnl"] is not None
+                and "platform_pnl" not in data
+            ):
+                values = (*values[:-1], previous_leg["platform_pnl"])
+            originals = (saved or {}).get("original_costs", {}).get("amounts", {})
+            if previous_leg and any(
+                name in data
+                and data[name] not in (None, "")
+                and number(data[name]) != number(previous_leg[name])
+                for name in originals
+            ):
+                raise ValueError("已有原币凭证的费用须通过历史参数修正")
+            quote_fx = (saved or {}).get("quote_fx")
+            if quote_fx and quote_fx["rate"] is None:
+                raise ValueError("缺少报价币至结算币的历史汇率，无法入账")
+            quote_rate = number(quote_fx["rate"]) if quote_fx else 1
+            if (
+                previous_leg is not None
+                and quote_fx
+                and in_zone(values[0], saved["account_zone"]).date().isoformat() != quote_fx["requested_day"]
+            ):
+                raise FieldError("timestamp", "报价币不同于结算币时，更改记账日期须修正历史汇率")
+            fee_specs = saved["fees"] if saved else {}
+            cost_currency = data.get("cost_currency")
+            if cost_currency is not None and previous_leg is None:
+                currency = (
+                    terms["account_currency"] if cost_currency == "account" else currency_code(cost_currency)
+                )
+                source = contract_terms["currency"]
+                if currency != source:
+                    charges_fields = ("fee", "tax", "commission", "swap", "rebate", "adjustment")
+                    original = {
+                        name: number(data[name])
+                        for name in charges_fields
+                        if data.get(name) not in (None, "")
+                    }
+                    fx = historical_fx(db, currency, source, in_zone(values[0], saved["account_zone"]).date())
+                    if fx["rate"] is None and any(original.values()):
+                        raise ValueError(f"平台费用缺少有效历史汇率 {currency}/{source}")
+                    saved["original_costs"] = {**fx, "amounts": original}
+                    data = {
+                        **data,
+                        **{
+                            name: str(value * number(fx["rate"])) if value else "0"
+                            for name, value in original.items()
+                        },
+                    }
+                    values = (
+                        *values[:7],
+                        str(number(data.get("swap") or 0)),
+                        str(number(data.get("adjustment") or 0)),
+                        *values[9:],
+                    )
+            auto = (
+                saved
+                and "account_fee" in fee_specs
+                and values[-2] == "manual"
+                and any(
+                    data.get(k) in (None, "") if previous_leg is None else k in data and data[k] in (None, "")
+                    for k in ("fee", "commission", "tax")
+                )
             )
             alternate = any(data.get(k + "_unit", "money") != "money" for k in ("spread", "slippage"))
-            if auto or alternate:
-                terms = get(
-                    db,
-                    """SELECT i.specs,t.factor,a.fee,a.zone FROM trades t JOIN instruments i ON i.id=t.instrument_id
-                    JOIN accounts a ON a.id=t.account_id WHERE t.id=?""",
-                    (trade,),
-                )
-                specs = json.loads(terms["specs"])
             if alternate:
                 converted = list(values)
                 for field, index in (("spread", 5), ("slippage", 6)):
@@ -401,58 +593,100 @@ class Store:
                                 data.get(field),
                                 data.get(field + "_unit", "money"),
                                 data["qty"],
-                                terms["factor"],
-                                specs.get("price_point"),
+                                contract_terms["factor"],
+                                contract_terms.get("point"),
+                                contract_terms.get("tick"),
                             )
+                            * (quote_rate if data.get(field + "_unit", "money") != "money" else 1)
                         )
                     except ValueError as exc:
                         raise FieldError(field, str(exc)) from exc
                 values = tuple(converted)
             if auto:
-                earlier = rows(
-                    db.execute(
-                        """SELECT * FROM executions WHERE trade_id=?
+                earlier = (
+                    rows(
+                        db.execute(
+                            """SELECT * FROM executions WHERE trade_id=?
                     AND (timestamp_utc_ms<? OR (timestamp_utc_ms=? AND id<?)) AND id IS NOT ?
                     ORDER BY timestamp_utc_ms,id""",
-                        (trade, utc_ms(values[0]), utc_ms(values[0]), key or 2**63 - 1, key),
+                            (trade, utc_ms(values[0]), utc_ms(values[0]), key or 2**63 - 1, key),
+                        )
+                    )
+                    if data["side"] == "close"
+                    and any(
+                        fee_specs.get(name) not in (None, "")
+                        for name in ("close_today_fee", "close_prior_fee")
+                    )
+                    else []
+                )
+                zone = ZoneInfo(saved["account_zone"])
+                defaults = configured_costs(
+                    fee_specs,
+                    fee_specs["account_fee"],
+                    {**data, "timestamp": values[0]},
+                    contract_terms["factor"],
+                    earlier,
+                    lambda stamp: market_day(stamp, zone, fee_specs),
+                )
+                defaults["tax"] *= quote_rate
+            else:
+                defaults = previous_leg or dict.fromkeys(("fee", "tax", "commission"), 0)
+            charges = tuple(
+                str(
+                    number(
+                        data[k]
+                        if data.get(k) not in (None, "")
+                        else previous_leg[k]
+                        if previous_leg is not None and k not in data
+                        else defaults[k]
                     )
                 )
-                zone = ZoneInfo(terms["zone"])
-                defaults = configured_costs(
-                    specs,
-                    terms["fee"],
-                    {**data, "timestamp": values[0]},
-                    terms["factor"],
-                    earlier,
-                    lambda stamp: market_day(stamp, zone, specs),
-                )
-            else:
-                defaults = dict.fromkeys(("fee", "tax", "commission"), 0)
-            charges = tuple(
-                str(number(data[k] if data.get(k) not in (None, "") else defaults[k]))
                 for k in ("fee", "tax", "commission")
             )
             values = (*values[:4], charges[0], *values[5:])
+            rebate = number(
+                data.get("rebate") or (previous_leg["rebate"] if previous_leg and "rebate" not in data else 0)
+            )
+            if rebate < 0:
+                raise ValueError("返佣以非负收入入账")
+            finance_values = (str(rebate), packed(saved) if saved is not None else None)
             if key is None:
                 db.execute(
                     """INSERT INTO executions(trade_id,timestamp,side,qty,price,fee,spread,slippage,swap,adjustment,
-                    stop,target,reference,execution_type,notes,external_id,source,platform_pnl,tax,commission,timestamp_utc_ms)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (trade, *values, *charges[1:], utc_ms(values[0])),
+                    stop,target,reference,execution_type,notes,external_id,source,platform_pnl,tax,commission,timestamp_utc_ms,rebate,finance_snapshot)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (trade, *values, *charges[1:], utc_ms(values[0]), *finance_values),
                 )
                 event = "execution_added"
             else:
                 cursor = db.execute(
                     """UPDATE executions SET timestamp=?,side=?,qty=?,price=?,fee=?,spread=?,
                   slippage=?,swap=?,adjustment=?,stop=?,target=?,reference=?,execution_type=?,notes=?,
-                  external_id=?,source=?,platform_pnl=?,tax=?,commission=?,timestamp_utc_ms=? WHERE id=? AND trade_id=?""",
-                    (*values, *charges[1:], utc_ms(values[0]), key, trade),
+                  external_id=?,source=?,platform_pnl=?,tax=?,commission=?,timestamp_utc_ms=?,rebate=?,finance_snapshot=?
+                  WHERE id=? AND trade_id=?""",
+                    (*values, *charges[1:], utc_ms(values[0]), *finance_values, key, trade),
                 )
                 if not cursor.rowcount:
                     raise ValueError("成交不存在")
                 event = "trade_updated"
             try:
                 previous, closed = self.recalculate(trade, db)
+                if previous_leg is not None:
+                    after = get(db, "SELECT * FROM executions WHERE id=?", (key,))
+                    if after != previous_leg:
+                        self.audit_finance(db, trade, "编辑成交", previous_leg, after)
+                db.execute(
+                    "DELETE FROM daily_equity WHERE account_id=? AND day>=?",
+                    (
+                        terms["account_id"],
+                        min(
+                            in_zone(values[0], terms["account_zone"]).date().isoformat(),
+                            in_zone(previous_leg["timestamp"], terms["account_zone"]).date().isoformat()
+                            if previous_leg and known_legacy_ms(previous_leg["timestamp"]) is not None
+                            else in_zone(values[0], terms["account_zone"]).date().isoformat(),
+                        ),
+                    ),
+                )
             except ValueError as exc:
                 if "平仓数量" in str(exc):
                     raise FieldError("qty", str(exc)) from exc
@@ -462,10 +696,262 @@ class Store:
             if closed and not previous:
                 self.emit("trade_closed", id=trade)
 
+    def audit_finance(self, conn, trade, reason, before, after):
+        conn.execute(
+            """INSERT INTO finance_corrections(trade_id,timestamp_utc_ms,reason,previous,revised)
+               VALUES(?,?,?,?,?)""",
+            (trade, utc_ms(self.timestamp()), reason, packed(before), packed(after)),
+        )
+
+    def financial_issues(self):
+        with self.db.read() as conn:
+            return rows(conn.execute("SELECT * FROM financial_verification_issues ORDER BY table_name,id"))
+
+    def financial_audit(self, trade):
+        with self.db.read() as conn:
+            return rows(
+                conn.execute("SELECT * FROM finance_corrections WHERE trade_id=? ORDER BY id", (trade,))
+            )
+
+    def correct_financial_parameters(
+        self,
+        trade,
+        *,
+        authorized=False,
+        reason="",
+        terms=None,
+        fx=None,
+        charges=None,
+        timestamps=None,
+        quote_fx=None,
+        basis=None,
+        provenance=None,
+    ):
+        """Apply explicit historical evidence. Mapping keys in fx/charges/timestamps are execution IDs."""
+        if authorized is not True or not reason.strip():
+            raise ValueError("修正历史参数需要明确授权并填写理由")
+        if all(item is None for item in (terms, fx, charges, timestamps, quote_fx, basis)):
+            raise ValueError("请指定要修正的历史参数")
+        with self.db.write() as conn:
+            record, legs = self.details(trade, conn)
+            context = json.loads(record["finance_terms"]) if record["finance_terms"] else None
+            prior_contract = context["contract"] if context else {}
+            ids = {leg["id"] for leg in legs}
+            invalid = set().union(*(mapping or {} for mapping in (fx, charges, timestamps, quote_fx))) - ids
+            if not ids or invalid:
+                raise ValueError("主单无成交或指定成交不存在")
+            target = get(conn, "SELECT currency,zone FROM accounts WHERE id=?", (record["account_id"],))
+            if terms is not None:
+                if not provenance or not provenance.strip():
+                    raise ValueError("确认历史合约规格须提供凭证来源")
+                corrected = {**prior_contract, **terms}
+                currency = currency_code(corrected.get("currency", record["currency"]))
+                multiplier = positive_field("multiplier", corrected.get("multiplier"))
+                size = positive_field("size", corrected.get("size"))
+                for name in ("tick", "point"):
+                    if corrected.get(name) not in (None, ""):
+                        corrected[name] = str(positive_field(name, corrected[name]))
+                if corrected.get("quote"):
+                    corrected["quote"] = currency_code(corrected["quote"])
+                corrected.update(
+                    multiplier=str(multiplier),
+                    size=str(size),
+                    currency=currency,
+                    factor=str(contract_factor(multiplier, size)),
+                )
+                rounded(ZERO, corrected)
+                context = {**(context or {"session": {}}), "contract": corrected}
+                conn.execute(
+                    "UPDATE trades SET finance_terms=?,factor=?,currency=? WHERE id=?",
+                    (packed(context), corrected["factor"], currency, trade),
+                )
+            else:
+                corrected = prior_contract or {"currency": record["currency"], "factor": record["factor"]}
+            for leg in legs:
+                key = leg["id"]
+                if terms is None and not any(
+                    key in mapping for mapping in (fx or {}, charges or {}, timestamps or {}, quote_fx or {})
+                ):
+                    continue
+                raw = leg["snapshot"]
+                zone = raw["account_zone"] if raw else target["zone"]
+                stamp = utc((timestamps or {}).get(key, leg["timestamp"]))
+                if raw is None:
+                    raw = {"verified": False, "fees": {}, "platform_currency": None, "account_zone": zone}
+                saved_fx = raw.get("fx") or {}
+                day = in_zone(stamp, zone).date().isoformat()
+                source = corrected["currency"]
+                if key in (fx or {}) or source == target["currency"]:
+                    saved_fx = validated_fx((fx or {}).get(key, {}), source, target["currency"], day)
+                elif (saved_fx.get("source"), saved_fx.get("target"), saved_fx.get("requested_day")) != (
+                    source,
+                    target["currency"],
+                    day,
+                ):
+                    saved_fx = {
+                        "source": source,
+                        "target": target["currency"],
+                        "requested_day": day,
+                        "rate": None,
+                    }
+                quote = corrected.get("quote") or source
+                saved_quote = raw.get("quote_fx") or {}
+                if quote == source:
+                    saved_quote = None
+                elif key in (quote_fx or {}):
+                    saved_quote = validated_fx(quote_fx[key], quote, source, day)
+                elif (
+                    saved_quote.get("source"),
+                    saved_quote.get("target"),
+                    saved_quote.get("requested_day"),
+                ) != (quote, source, day):
+                    raise ValueError("报价币修正需要提供该笔成交的历史换汇凭证")
+                raw = {**raw, "contract": corrected, "fx": saved_fx, "quote_fx": saved_quote}
+                if raw.get("original_costs"):
+                    if source != (leg["snapshot"] or {}).get("contract", {}).get("currency"):
+                        raise ValueError("有平台原币费用的成交暂不能修正结算币种")
+                    affected = (charges or {}).get(key, {})
+                    original = raw["original_costs"]
+                    raw["original_costs"] = {
+                        **original,
+                        "amounts": {
+                            name: value for name, value in original["amounts"].items() if name not in affected
+                        },
+                    }
+                if terms is not None:
+                    raw.update(verified=True, provenance=provenance.strip())
+                monetary = charges.get(key, {}) if charges else {}
+                names = ("fee", "tax", "commission", "swap", "rebate", "adjustment")
+                if set(monetary) - set(names):
+                    raise ValueError("历史费用字段无效")
+                values = [str(number(monetary.get(name, leg[name]))) for name in names]
+                if number(values[4]) < 0:
+                    raise ValueError("返佣以非负收入入账")
+                conn.execute(
+                    """UPDATE executions SET fee=?,tax=?,commission=?,swap=?,rebate=?,adjustment=?,
+                       timestamp=?,timestamp_utc_ms=?,finance_snapshot=? WHERE id=?""",
+                    (*values, stamp, utc_ms(stamp), packed(raw), key),
+                )
+            if basis is not None:
+                if not set(basis) <= {"initial_risk", "opening_equity"}:
+                    raise ValueError("风险或净值修正字段无效")
+                initial = basis.get("initial_risk", record["locked_risk"])
+                equity = basis.get("opening_equity", record["opening_equity"])
+                initial = number(initial) if initial is not None else None
+                equity = number(equity) if equity is not None else None
+                if initial is not None and initial <= 0:
+                    raise ValueError("Initial 1R 必须为正")
+                conn.execute(
+                    "UPDATE trades SET initial_risk=?,locked_risk=?,opening_equity=? WHERE id=?",
+                    (
+                        None if initial is None else str(initial),
+                        None if initial is None else str(initial),
+                        None if equity is None else str(equity),
+                        trade,
+                    ),
+                )
+            self.recalculate(trade, conn)
+            self.audit_finance(
+                conn,
+                trade,
+                reason.strip(),
+                dict(zip(("trade", "executions"), (record, legs))),
+                dict(zip(("trade", "executions"), self.details(trade, conn))),
+            )
+            conn.execute("DELETE FROM daily_equity WHERE account_id=?", (record["account_id"],))
+        self.emit("trade_updated", id=trade)
+
+    def record_stop(self, trade, timestamp, price=None):
+        stamp = utc(timestamp)
+        if price is not None and number(price) <= 0:
+            raise ValueError("止损必须为正")
+        if utc_ms(stamp) > utc_ms(self.timestamp()):
+            raise ValueError("止损变更不得晚于当前时间")
+        with self.db.write() as conn:
+            record, legs = self.details(trade, conn)
+            if (
+                not legs
+                or utc_ms(stamp) < utc_ms(legs[0]["timestamp"])
+                or (record["closed"] is not None and utc_ms(stamp) >= utc_ms(record["closed"]))
+            ):
+                raise ValueError("止损变更须发生在持仓期间")
+            account = get(conn, "SELECT currency,zone FROM accounts WHERE id=?", (record["account_id"],))
+            day = in_zone(stamp, account["zone"]).date()
+            terms = json.loads(record["finance_terms"])["contract"] if record["finance_terms"] else {}
+            quote = terms.get("quote") or record["currency"]
+            fx = {
+                "fx": historical_fx(conn, record["currency"], account["currency"], day),
+                "quote_fx": historical_fx(conn, quote, record["currency"], day)
+                if quote != record["currency"]
+                else None,
+            }
+            conn.execute(
+                "INSERT INTO risk_stops(trade_id,timestamp,timestamp_utc_ms,price,fx_snapshot) VALUES(?,?,?,?,?)",
+                (trade, stamp, utc_ms(stamp), str(number(price)) if price is not None else None, packed(fx)),
+            )
+            self.recalculate(trade, conn)
+        self.emit("trade_updated", id=trade)
+
+    def reverse(self, trade, data):
+        """Apply one explicit opposite fill, splitting transaction amounts by quantity."""
+        with self.db.write() as conn:
+            record, legs = self.details(trade, conn)
+            live = number(json.loads(record["result"]).get("qty", 0))
+            quantity = number(data["qty"])
+            if record["deleted"] or not legs or live <= 0 or quantity <= live:
+                raise ValueError("反向成交数量必须超过当前未平持仓")
+            if utc_ms(data["timestamp"]) < utc_ms(legs[-1]["timestamp"]):
+                raise ValueError("反向成交不得早于最近成交")
+            closing = {**data, "qty": live, "side": "close", "stop": None, "execution_type": "反向平仓"}
+            opening = {
+                **data,
+                "qty": quantity - live,
+                "side": "open",
+                "platform_pnl": None,
+                "execution_type": "反向开仓",
+            }
+            amount_fields = ["fee", "tax", "commission", "swap", "rebate", "adjustment"]
+            amount_fields.extend(
+                field for field in ("spread", "slippage") if data.get(field + "_unit", "money") == "money"
+            )
+            for field in amount_fields:
+                if data.get(field) not in (None, ""):
+                    value = number(data[field])
+                    closing[field] = value * live / quantity
+                    opening[field] = value - closing[field]
+            self.execution(trade, closing, conn=conn)
+            account = get(conn, "SELECT * FROM accounts WHERE id=?", (record["account_id"],))
+            local = in_zone(data["timestamp"], account["zone"])
+            day_start = utc_ms(local.replace(hour=0, minute=0, second=0, microsecond=0))
+            cutoff = utc_ms(data["timestamp"]) + 1
+            try:
+                balance, floating = AccountLedger(self)._valuation(conn, account, cutoff, day_start)
+                equity = balance + floating if balance is not None and floating is not None else None
+            except ValueError:
+                equity = None
+            reverse_trade = self.trade(
+                record["account_id"],
+                record["instrument_id"],
+                -record["direction"],
+                conn=conn,
+                opening_equity_value=equity,
+            )
+            self.execution(reverse_trade, opening, conn=conn)
+        self.emit("trade_closed", id=trade)
+        self.emit("trade_created", id=reverse_trade)
+        self.emit("execution_added", id=reverse_trade)
+        return reverse_trade
+
     def remove_execution(self, trade, leg):
         with self.db.write() as conn:
+            previous = get(conn, "SELECT * FROM executions WHERE id=? AND trade_id=?", (leg, trade))
             conn.execute("DELETE FROM executions WHERE id=? AND trade_id=?", (leg, trade))
             self.recalculate(trade, conn)
+            self.audit_finance(conn, trade, "删除成交", previous, None)
+            conn.execute(
+                "DELETE FROM daily_equity WHERE account_id=(SELECT account_id FROM trades WHERE id=?)",
+                (trade,),
+            )
         self.emit("trade_updated", id=trade)
 
     def set_risk(self, trade, risk, added):
@@ -474,7 +960,7 @@ class Store:
             raise ValueError("风险金额不能为负")
         with self.db.write() as conn:
             conn.execute(
-                """UPDATE trades SET initial_risk=CASE WHEN locked_risk IS NULL THEN ? ELSE initial_risk END,
+                """UPDATE trades SET initial_risk=CASE WHEN basis_time IS NULL THEN ? ELSE initial_risk END,
                          added_risk=? WHERE id=?""",
                 (*values, trade),
             )
@@ -484,6 +970,10 @@ class Store:
     def delete(self, trade, deleted=True):
         with self.db.write() as conn:
             conn.execute("UPDATE trades SET deleted=? WHERE id=?", (int(deleted), trade))
+            conn.execute(
+                "DELETE FROM daily_equity WHERE account_id=(SELECT account_id FROM trades WHERE id=?)",
+                (trade,),
+            )
         self.emit("trade_deleted" if deleted else "trade_updated", id=trade)
 
     def review(self, trade, stage, data):
@@ -505,7 +995,11 @@ class Store:
                 (trade, stage, packed(data)),
             )
             if stage == 2:
-                self.recalculate(trade, conn)
+                existing = conn.execute(
+                    "SELECT finance_terms,basis_time FROM trades WHERE id=?", (trade,)
+                ).fetchone()
+                if existing[0] or not existing[1]:
+                    self.recalculate(trade, conn)
         self.emit("trade_updated", id=trade)
 
     def reviews(self, trade):
@@ -525,16 +1019,31 @@ class Store:
         price, timestamp = number(price), utc(timestamp)
         with self.db.write() as conn:
             record, legs = self.details(trade, conn)
-            result = json.loads(record["result"])
-            if not legs or not number(result["qty"]) or record["deleted"]:
-                raise ValueError("标价只能用于仍有持仓的交易")
-            if utc_ms(timestamp) < utc_ms(legs[-1]["timestamp"]) or utc_ms(timestamp) > utc_ms(
-                self.timestamp()
+            instant = utc_ms(timestamp)
+            if instant > utc_ms(self.timestamp()) or any(
+                known_legacy_ms(leg["timestamp"]) is None for leg in legs
             ):
-                raise FieldError("timestamp", "标记时间应不早于最新成交，也不能晚于现在")
+                raise FieldError("timestamp", "标记时间不能晚于现在，旧成交需有可信时间")
+            earlier = [leg for leg in legs if utc_ms(leg["timestamp"]) <= instant]
+            position, _ = post_executions(earlier, record["direction"], record["factor"])
+            if not position.qty or record["deleted"]:
+                raise FieldError("timestamp", "标记时间必须有未平持仓")
             if price <= 0:
                 raise ValueError("估值价格必须为正")
-            instant = utc_ms(timestamp)
+            conn.execute(
+                "DELETE FROM daily_equity WHERE account_id=? AND day>=?",
+                (
+                    record["account_id"],
+                    in_zone(
+                        timestamp,
+                        conn.execute(
+                            "SELECT zone FROM accounts WHERE id=?", (record["account_id"],)
+                        ).fetchone()[0],
+                    )
+                    .date()
+                    .isoformat(),
+                ),
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO mark_history(trade_id,timestamp,price,timestamp_utc_ms) VALUES(?,?,?,?)",
                 (trade, timestamp, str(price), instant),
@@ -569,15 +1078,17 @@ class Store:
                 (source, target, day.isoformat(), str(rate), provenance.strip()),
             )
 
-    def rate(self, source, target, day=None, *, conn=None):
+    def rate(self, source, target, day=None, *, conn=None, require_history=False):
         if source == target:
             return Decimal(1)
         if conn is None:
             with self.db.read() as db:
-                return self.rate(source, target, day, conn=db)
+                return self.rate(source, target, day, conn=db, require_history=require_history)
         historical = dated_rate(conn, source, target, day)
         if historical is not None:
             return historical
+        if require_history:
+            raise ValueError(f"缺少有效历史汇率 {source}/{target}")
         row = conn.execute("SELECT value FROM settings WHERE key='rates'").fetchone()
         rates = json.loads(row[0]) if row else {}
         direct = rates.get(f"{source}/{target}")
@@ -588,7 +1099,9 @@ class Store:
             raise ValueError(f"缺少有效汇率 {source}/{target}")
         return rate
 
-    def cash(self, account, timestamp, kind, amount, notes="", recipient=None, incoming=None):
+    def cash(
+        self, account, timestamp, kind, amount, notes="", recipient=None, incoming=None, *, currency=None
+    ):
         amount = number(amount)
         timestamp = utc(timestamp)
         if kind in {"入金", "出金", "划转"} and amount <= 0:
@@ -596,42 +1109,56 @@ class Store:
         if kind not in {"入金", "出金", "划转", "利息", "分红", "其他"}:
             raise ValueError("资金类型无效")
         with self.db.write() as conn:
+            origin = get(conn, "SELECT currency,zone FROM accounts WHERE id=?", (account,))
+            base = origin["currency"]
+            source = currency_code(currency) if currency else base
+            day = in_zone(timestamp, origin["zone"]).date()
+            transfer = None
             if kind != "划转":
+                original = -amount if kind == "出金" else amount
+                fx = historical_fx(conn, source, base, day)
+                if fx["rate"] is None:
+                    raise ValueError(f"缺少有效历史汇率 {source}/{base}")
+                entries = [(account, original * number(fx["rate"]), {**fx, "original": original}, day)]
+            else:
+                if recipient == account or recipient is None or source != base:
+                    raise FieldError("recipient", "请指定另一收款账户，转出金额使用付款账户币种")
+                target = get(conn, "SELECT currency,zone FROM accounts WHERE id=?", (recipient,))
+                fx = historical_fx(conn, base, target["currency"], day)
+                if incoming not in (None, ""):
+                    received = number(incoming)
+                    if received <= 0 or (target["currency"] == base and received != amount):
+                        raise FieldError("incoming", "到账金额无效")
+                    fx.update(rate=str(received / amount), day=day.isoformat(), provenance="用户确认到账金额")
+                elif fx["rate"] is None:
+                    raise ValueError(f"缺少有效历史汇率 {base}/{target['currency']}")
+                else:
+                    received = amount * number(fx["rate"])
+                transfer = uuid4().hex
+                target_day = in_zone(timestamp, target["zone"]).date()
+                entries = [
+                    (account, -amount, {**fx, "original": -amount, "role": "out"}, day),
+                    (recipient, received, {**fx, "original": amount, "role": "in"}, target_day),
+                ]
+            for identity, value, evidence, local_day in entries:
                 conn.execute(
-                    """INSERT INTO cash(account_id,timestamp,kind,amount,transfer,notes,timestamp_utc_ms)
-                         VALUES(?,?,?,?,NULL,?,?)""",
+                    """INSERT INTO cash(account_id,timestamp,kind,amount,transfer,notes,timestamp_utc_ms,fx_snapshot)
+                       VALUES(?,?,?,?,?,?,?,?)""",
                     (
-                        account,
+                        identity,
                         timestamp,
                         kind,
-                        str(-amount if kind == "出金" else amount),
+                        str(value),
+                        transfer,
                         notes,
                         utc_ms(timestamp),
+                        packed(evidence),
                     ),
                 )
-                return
-            if recipient == account or recipient is None:
-                raise FieldError("recipient", "请指定另一收款账户")
-            origin = get(conn, "SELECT currency,zone FROM accounts WHERE id=?", (account,))
-            source = origin["currency"]
-            target = get(conn, "SELECT currency FROM accounts WHERE id=?", (recipient,))["currency"]
-            rate_day = in_zone(timestamp, origin["zone"]).date()
-            received = (
-                number(incoming)
-                if incoming not in (None, "")
-                else amount * self.rate(source, target, rate_day, conn=conn)
-            )
-            if received <= 0 or (source == target and received != amount):
-                raise FieldError("incoming", "到账金额无效")
-            transfer = uuid4().hex
-            conn.executemany(
-                """INSERT INTO cash(account_id,timestamp,kind,amount,transfer,notes,timestamp_utc_ms)
-                     VALUES(?,?,?,?,?,?,?)""",
-                [
-                    (account, timestamp, kind, str(-amount), transfer, notes, utc_ms(timestamp)),
-                    (recipient, timestamp, kind, str(received), transfer, notes, utc_ms(timestamp)),
-                ],
-            )
+                conn.execute(
+                    "DELETE FROM daily_equity WHERE account_id=? AND day>=?",
+                    (identity, local_day.isoformat()),
+                )
 
     def trades(self, account, search="", status="active", offset=0, limit=100):
         clauses = {

@@ -15,8 +15,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..ledger_finance import realized_return
 from ..calendars import archive_path, describe_session
-from ..finance import ZERO, ratio
+from ..finance import ZERO
 from ..periods import bounds
 from .common import Grid, button, combo, confirm, form, ribbon, show
 
@@ -202,9 +203,9 @@ class Analytics(QWidget):
                     task.report(1, 2, "正在计算资金曲线")
                 beginning, curve, (amount, fraction), sharpe = report.curves(accounts, target, start, end)
             metrics["资金余额"] = curve[-1][1] if curve else beginning
-            metrics["已实现交易收益率"] = ratio(curve[-1][2] if curve else ZERO, beginning)
-            metrics["资金余额最大回撤"] = amount
-            metrics["资金余额回撤率"] = fraction
+            metrics["已实现交易收益率"] = realized_return(curve[-1][2] if curve else ZERO, beginning)
+            metrics["已实现盈亏最大回撤"] = amount
+            metrics["已实现盈亏回撤率"] = fraction
             metrics["夏普（有活动日）"] = sharpe
             return (data, curve, beginning, metrics), ""
         except ValueError as exc:
@@ -246,7 +247,7 @@ class Analytics(QWidget):
                 status += "    ·    当前范围暂无已关闭交易"
             self.plot()
         self.heading.setText(status)
-        percentage = {"胜率", "亏损率", "保本率", "逻辑一致率", "资金余额回撤率", "已实现交易收益率"}
+        percentage = {"胜率", "亏损率", "保本率", "逻辑一致率", "已实现盈亏回撤率", "已实现交易收益率"}
         self.metrics.fill(
             [
                 (name, f"{value:.2%}" if value is not None and name in percentage else value)

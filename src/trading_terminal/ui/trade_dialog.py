@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..extensions import Extensions
-from ..finance import calculate, execution_slippage, number, unrealized
+from ..finance import execution_slippage, number, post_executions, unrealized
 from ..review_fields import STAGES
 from ..numeric import DecimalField, MONEY, NONNEGATIVE, POSITIVE, REQUIRED_POSITIVE, RISK, SCORE
 from ..timebase import as_utc, in_zone, known_legacy_ms, utc, utc_ms
@@ -70,6 +70,12 @@ class TradeDialog(QDialog):
                 self.mark_button,
             )
         )
+        panel.addLayout(
+            ribbon(
+                button("记录移动止损", self.move_stop),
+                button("历史金融参数修正", self.correct_finance),
+            )
+        )
         panel.addWidget(self.executions)
         for stage, title in enumerate(("事前事实", "事前决策", "事中执行", "事后评价"), 1):
             panel = self.tab(title)
@@ -110,19 +116,21 @@ class TradeDialog(QDialog):
         self.record, self.legs = self.store.details(self.key)
         value = json.loads(self.record["result"])
         unknown_times = any(known_legacy_ms(leg["timestamp"]) is None for leg in self.legs)
-        reconstructed = (
-            None
-            if unknown_times
-            else calculate(self.legs, self.record["direction"], self.record["factor"])[0]
-        )
-        closing = [leg for leg in self.legs if leg["side"] == "close"]
-        platform = [number(leg["platform_pnl"]) for leg in closing if leg["platform_pnl"] is not None]
         discrepancy = ""
-        if platform and reconstructed is not None:
-            if len(platform) == len(closing):
-                discrepancy = f"    平台原始盈亏差额 {show(sum(platform) - reconstructed.gross)}"
-            else:
-                discrepancy = "    平台原始盈亏覆盖不完整"
+        if not unknown_times:
+            _, postings = post_executions(self.legs, self.record["direction"], self.record["factor"])
+            closing = [
+                event for leg, event in zip(self.legs, postings, strict=True) if leg["side"] == "close"
+            ]
+            differences = [
+                event.platform_difference for event in closing if event.platform_difference is not None
+            ]
+            if any(event.platform_pnl is not None for event in closing):
+                discrepancy = (
+                    f"    平台差异按币种逐笔核对（{len(differences)}/{len(closing)} 笔）"
+                    if len(differences) != len(closing) or not differences
+                    else f"    平台差异 {sum(value != 0 for value in differences)} 笔"
+                )
         self.mark_button.setEnabled(
             bool(number(value.get("qty", 0))) and not self.record["deleted"] and not unknown_times
         )
@@ -141,13 +149,18 @@ class TradeDialog(QDialog):
                 if usable
                 else "\n未设置成交后有效标价"
             )
+        if self.legs and any(not (leg["snapshot"] or {}).get("verified") for leg in self.legs):
+            valuation += "\n历史成交参数待核实"
+        if self.legs and value.get("account_net") is None and self.record.get("finance_terms"):
+            valuation += "\n账户币净盈亏不可用，请核对历史汇率"
         if unknown_times:
             valuation += "\n历史成交时区未确认，已有汇总为历史缓存。编辑对应成交可更正时间。"
         self.summary.setText(
             f"持仓 {value.get('qty', '0')}    毛盈亏 {value.get('gross', '0')}    "
             f"净盈亏 {value.get('net', '0')} {self.record['currency']}    "
-            f"初始 R {show(value.get('r'))}    总风险 R {show(value.get('total_r'))}{discrepancy}\n"
+            f"初始 R {show(value.get('r'))}    最大风险 R {show(value.get('max_r'))}{discrepancy}\n"
             f"初始计划风险 {show(value.get('risk', self.record['initial_risk']))}    "
+            f"最大计划风险 {show(value.get('maximum_risk'))}    开仓净值 {show(self.record['opening_equity'])}\n"
             f"计划盈亏比 {show(value.get('planned_ratio'))}{valuation}"
         )
         zone = self.host.zone()
@@ -205,7 +218,10 @@ class TradeDialog(QDialog):
             row for row in self.store.list("instruments") if row["id"] == self.record["instrument_id"]
         )
         specs = json.loads(asset["specs"])
-        exchange = ZoneInfo(specs["zone"]) if specs.get("zone") else zone
+        recorded = (leg.get("snapshot") or {}).get("contract")
+        campaign = json.loads(self.record["finance_terms"]) if self.record["finance_terms"] else {}
+        session = campaign.get("session", specs)
+        exchange = ZoneInfo(session["zone"]) if session.get("zone") else zone
         old_stamp = leg.get("timestamp")
         unconfirmed = old_stamp is not None and known_legacy_ms(old_stamp) is None
         source_time = self.host.clock_source.utcnow() if unconfirmed or not old_stamp else as_utc(old_stamp)
@@ -218,11 +234,13 @@ class TradeDialog(QDialog):
         local = source_time.astimezone(zone)
         venue = source_time.astimezone(exchange)
         side = leg.get("side") or ("close" if self.legs else "open")
-        default_fee = self.host.account_record().get("fee", "0")
         names = (
             ("qty", "数量", "1"),
             ("price", "成交价", ""),
-            ("fee", "手续费（返佣为负）", default_fee),
+            ("fee", "手续费（留空采用默认规则）", ""),
+            ("commission", "佣金（正数扣款）", ""),
+            ("tax", "税费（正数扣款）", ""),
+            ("rebate", "返佣收入", "0"),
             ("spread", "点差成本", "0"),
             ("slippage", "滑点成本", "0"),
             ("swap", "隔夜利息", "0"),
@@ -247,10 +265,20 @@ class TradeDialog(QDialog):
                 None,
                 lambda value: aware_local(value, exchange) if value or not unconfirmed else None,
             ),
-            ("side", "开平", side, [("开仓 / 加仓", "open"), ("减仓 / 平仓", "close")]),
+            (
+                "side",
+                "开平",
+                side,
+                [("开仓 / 加仓", "open"), ("减仓 / 平仓", "close")]
+                + (
+                    [("反向成交（超出余额并新建主单）", "reverse")]
+                    if key is None and self.legs and not self.record["closed"]
+                    else []
+                ),
+            ),
             ("execution_type", "类型", (leg.get("execution_type") or "").split("|")[0]),
         ]
-        tick = specs.get("tick")
+        tick = (recorded or campaign.get("contract") or specs).get("tick")
         try:
             tick = number(tick) if tick else None
         except ValueError:
@@ -264,10 +292,20 @@ class TradeDialog(QDialog):
             else:
                 kind = NONNEGATIVE if key_name == "spread" else MONEY
             fields.append((key_name, label, leg.get(key_name, default), kind))
-        units = [("货币金额", "money"), ("价格差", "difference"), ("Points（报价点）", "points")]
+        units = [
+            ("货币金额", "money"),
+            ("价格差", "difference"),
+            ("Points（报价点）", "points"),
+            ("Tick 数", "ticks"),
+        ]
         fields += [
             ("spread_unit", "点差单位", "money", units),
             ("slippage_unit", "手动滑点单位", "money", units),
+            (
+                "platform_currency",
+                "平台盈亏币种（三字母）",
+                (leg.get("snapshot") or {}).get("platform_currency") or "",
+            ),
             ("manual_slippage", "手动覆盖滑点", leg.get("manual_slippage", False), "bool"),
             ("notes", "备注", leg.get("notes", ""), "long"),
         ]
@@ -295,10 +333,70 @@ class TradeDialog(QDialog):
             data["timestamp"] = (
                 utc(data["timestamp"]) if unconfirmed else aware_local(data["timestamp"], zone)
             )
-            self.store.execution(self.key, {**leg, **data}, key)
+            if data["side"] == "reverse":
+                self.store.reverse(self.key, {**leg, **data})
+            else:
+                self.store.execution(self.key, {**leg, **data}, key)
 
         dialog.action = save
         if dialog.exec():
+            self.refresh()
+
+    def move_stop(self):
+        if form(
+            self,
+            "记录移动止损",
+            [
+                ("timestamp", "变更时间（含 UTC 偏移）", self.store.timestamp(), None, utc),
+                ("price", "新止损价（留空撤销）", "", POSITIVE),
+            ],
+            lambda d: self.store.record_stop(self.key, d["timestamp"], d["price"] or None),
+        ):
+            self.refresh()
+
+    def correct_finance(self):
+        fields = [
+            ("reason", "修正理由", ""),
+            ("provenance", "合约凭证来源（修正规格时必填）", ""),
+            ("multiplier", "历史合约乘数", "", POSITIVE),
+            ("size", "历史每成交单位数量", "", POSITIVE),
+            ("tick", "历史 Tick", "", POSITIVE),
+            ("point", "历史 Point", "", POSITIVE),
+            ("initial_risk", "历史 Initial 1R（账户币）", "", POSITIVE),
+            ("opening_equity", "历史开仓净值（账户币）", "", MONEY),
+            ("fx_execution", "待修正的成交编号（见子成交表）", "", POSITIVE),
+            ("rate", "该笔历史汇率", "", POSITIVE),
+            ("day", "汇率日期（YYYY-MM-DD）", ""),
+            ("fx_source", "汇率凭证来源", ""),
+            ("authorized", "授权重算选中主单并保留审计记录", False, "bool"),
+        ]
+
+        def save(data):
+            terms = {name: data[name] for name in ("multiplier", "size", "tick", "point") if data[name]}
+            basis = {name: data[name] for name in ("initial_risk", "opening_equity") if data[name]}
+            fx = {}
+            if any(data[name] for name in ("fx_execution", "rate", "day", "fx_source")):
+                if not all(data[name] for name in ("fx_execution", "rate", "day", "fx_source")):
+                    raise ValueError("请填写成交编号、汇率、日期和凭证来源")
+                identity = number(data["fx_execution"])
+                if identity != int(identity):
+                    raise ValueError("成交编号必须为整数")
+                fx[int(identity)] = {
+                    "rate": data["rate"],
+                    "day": data["day"],
+                    "provenance": data["fx_source"],
+                }
+            self.store.correct_financial_parameters(
+                self.key,
+                authorized=data["authorized"],
+                reason=data["reason"],
+                terms=terms or None,
+                basis=basis or None,
+                fx=fx or None,
+                provenance=data["provenance"],
+            )
+
+        if form(self, "修正历史金融参数（可只填需要修正的字段）", fields, save):
             self.refresh()
 
     def remove(self):

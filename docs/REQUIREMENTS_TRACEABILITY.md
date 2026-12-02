@@ -67,3 +67,15 @@
 | 24 | 分阶段提交与进度说明 | Git、DEVELOPMENT_PROGRESS.md | git log | 已实现并通过测试 | 第五阶段受数据门控 |
 | 25 | 二次审查与交付文档 | docs | FINAL_AUDIT.md | 已实现并通过测试 | 完整需求见本表及已知限制 |
 | 26 | PyInstaller onedir、构建和启动脚本 | build_exe.py、build.bat、run.bat | verify_frozen.py | 已实现并通过测试 | 完整目录为交付物 |
+
+
+## 第三阶段
+
+| 需求 | 实现 | 验证 |
+| --- | --- | --- |
+| 历史参数、成交费用、历史换汇与授权修正 | `execution_terms.py`、`store.py`、Alembic 0007 | 历史设置修改、汇率更新、旧库升级、审计、GUI 授权 |
+| 加减仓、成本、反向成交与平台原始金额 | `finance.py`、`store.py` | 多空、分批平仓、超额回滚、反向拆单、币种差异 |
+| Initial 1R、Maximum Risk Exposure 与 Entry Equity | `ledger_finance.py`、`store.py` | 初始止损、移动止损、后续入金、缺失数据 |
+| 账户余额、逐笔损益、已清仓统计和 MTM | `ledger_finance.py`、`periods.py` | 资金流隔离、无行情、历史估值、零分母和回撤 |
+
+专项回归位于 `tests/test_financial_stage3.py`。规则及适用范围见 [金融计算规则](CALCULATION_RULES.md)。

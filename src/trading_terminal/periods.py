@@ -6,7 +6,9 @@ from zoneinfo import ZoneInfo
 
 from .accounting import market_day
 from .extensions import Extensions
-from .finance import ZERO, calculate, drawdown, number, ratio, sharpe, summarize, unrealized
+from .execution_terms import specs_for_trade
+from .finance import ZERO, drawdown, number, post_executions, ratio, sharpe, summarize, translated
+from .ledger_finance import AccountLedger, account_result
 from .store import get, rows, utc
 from .timebase import in_zone, utc_ms
 
@@ -138,14 +140,16 @@ class Reporting:
                 require_confirmed_times(conn, account_id)
                 sql = "t.account_id=? AND t.deleted=0 AND t.closed_utc_ms IS NOT NULL"
                 args = [account_id]
-                has_night = conn.execute(
-                    """SELECT 1 FROM trades t JOIN instruments i ON i.id=t.instrument_id
-                   WHERE t.account_id=? AND json_extract(i.specs,'$.night_start') != '' LIMIT 1""",
-                    (account_id,),
-                ).fetchone()
-                if start and start > date.min and not has_night:
-                    sql += " AND t.closed_utc_ms>=?"
-                    args.append(utc_ms(datetime.combine(start - timedelta(days=1), time.min, UTC)))
+                if start and (start - date.min).days > 8:
+                    # Allow a weekend/holiday night-session rollover. Exact filtering below uses the frozen calendar.
+                    has_night = conn.execute(
+                        """SELECT 1 FROM trades WHERE account_id=?
+                        AND json_extract(finance_terms,'$.session.night_start') IS NOT NULL LIMIT 1""",
+                        (account_id,),
+                    ).fetchone()
+                    if not has_night:
+                        sql += " AND t.closed_utc_ms>=?"
+                        args.append(utc_ms(datetime.combine(start - timedelta(days=1), time.min, UTC)))
                 if end and end < date.max:
                     sql += " AND t.closed_utc_ms<?"
                     tail = min(2, (date.max - end).days)
@@ -167,7 +171,7 @@ class Reporting:
                 query = f"""SELECT t.*,i.code,i.market,i.specs FROM trades t JOIN instruments i ON t.instrument_id=i.id
                           WHERE {sql} ORDER BY t.closed_utc_ms,t.id"""
                 for row in rows(conn.execute(query, args)):
-                    day = campaign_day(row["closed"], zone, json.loads(row["specs"]))
+                    day = campaign_day(row["closed"], zone, specs_for_trade(row))
                     if (start and day < start) or (end and day > end):
                         continue
                     key = row["id"]
@@ -195,16 +199,33 @@ class Reporting:
                     if not matches(candidate, filters):
                         continue
                     amounts = result
+                    base = account["currency"]
                     if row["currency"] != currency:
                         _, legs = self.store.details(key, conn)
+                        native, events = post_executions(legs, row["direction"], row["factor"])
+                        if currency == base:
+                            amounts = account_result(row, legs, base, native, events).payload()
+                        else:
+                            from .execution_terms import booked_rate
 
-                        def exchange(stamp):
-                            return self.store.rate(
-                                row["currency"], currency, local_day(stamp, zone), conn=conn
-                            )
+                            by_id = {leg["id"]: leg for leg in legs}
 
-                        converted, _ = calculate(legs, row["direction"], row["factor"], exchange=exchange)
-                        amounts = converted.payload()
+                            def presentation(event):
+                                return self.store.rate(
+                                    base,
+                                    currency,
+                                    local_day(event.timestamp, zone),
+                                    conn=conn,
+                                    require_history=True,
+                                )
+
+                            amounts = translated(
+                                native,
+                                events,
+                                lambda event: booked_rate(by_id[event.execution_id], row["currency"], base),
+                                base,
+                                presentation,
+                            ).payload()
                     for field in (
                         "gross",
                         "net",
@@ -215,6 +236,7 @@ class Reporting:
                         "slippage",
                         "swap",
                         "adjustment",
+                        "rebate",
                     ):
                         result[field] = number(amounts.get(field, 0))
                     found.append(
@@ -240,69 +262,33 @@ class Reporting:
         return report
 
     def daily_snapshot(self, account, day):
-        with self.db.read() as conn:
+        def save(conn):
             acct = get(conn, "SELECT * FROM accounts WHERE id=?", (account,))
-            require_confirmed_times(conn, account, include_cash=True)
             zone = ZoneInfo(acct["zone"])
-            if day >= datetime.now(zone).date():
+            start = datetime.combine(day, time.min, tzinfo=zone)
+            if day >= in_zone(self.store.timestamp(), zone).date():
                 raise ValueError("请选择已经结束的自然日")
-            cutoff = utc_ms(datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone))
-            start = utc_ms(datetime.combine(day, time.min, tzinfo=zone))
-            balance = number(acct["initial"])
-            floating = ZERO
-            complete = True
-            for (amount,) in conn.execute(
-                "SELECT amount FROM cash WHERE account_id=? AND timestamp_utc_ms<?", (account, cutoff)
-            ):
-                balance += number(amount)
-            for record in rows(
+            cutoff = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
+            balance, floating = AccountLedger(self.store)._valuation(conn, acct, cutoff, utc_ms(start))
+            equity = balance + floating if balance is not None and floating is not None else None
+            if balance is not None:
                 conn.execute(
-                    """SELECT t.* FROM trades t WHERE t.account_id=? AND t.deleted=0
-                    AND EXISTS(SELECT 1 FROM executions e WHERE e.trade_id=t.id AND e.timestamp_utc_ms<?)""",
-                    (account, cutoff),
+                    """INSERT OR REPLACE INTO daily_equity(account_id,day,currency,balance,floating,equity,cutoff,cutoff_utc_ms)
+                               VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        account,
+                        day.isoformat(),
+                        acct["currency"],
+                        str(balance),
+                        None if floating is None else str(floating),
+                        None if equity is None else str(equity),
+                        utc(cutoff),
+                        utc_ms(cutoff),
+                    ),
                 )
-            ):
-                _, all_legs = self.store.details(record["id"], conn)
-                legs = [leg for leg in all_legs if utc_ms(leg["timestamp"]) < cutoff]
-                result, events = calculate(legs, record["direction"], record["factor"])
-                for stamp, delta in events:
-                    if delta:
-                        balance += delta * self.store.rate(
-                            record["currency"], acct["currency"], local_day(stamp, zone), conn=conn
-                        )
-                if not result.qty:
-                    continue
-                mark = conn.execute(
-                    """SELECT price FROM mark_history WHERE trade_id=? AND timestamp_utc_ms>=? AND timestamp_utc_ms<?
-                                    ORDER BY timestamp_utc_ms DESC LIMIT 1""",
-                    (record["id"], max(start, utc_ms(legs[-1]["timestamp"])), cutoff),
-                ).fetchone()
-                if not mark:
-                    complete = False
-                    continue
-                floating += unrealized(
-                    result.payload(), mark[0], record["direction"], record["factor"]
-                ) * self.store.rate(record["currency"], acct["currency"], day, conn=conn)
-            values = [
-                account,
-                day.isoformat(),
-                acct["currency"],
-                str(balance),
-                str(floating) if complete else None,
-                str(balance + floating) if complete else None,
-                utc(cutoff),
-                cutoff,
-            ]
-        with self.db.write() as conn:
-            current = get(conn, "SELECT initial, currency, zone FROM accounts WHERE id=?", (account,))
-            if any(current[key] != acct[key] for key in ("initial", "currency", "zone")):
-                raise ValueError("账户设置已变更，请重新生成资金快照")
-            conn.execute(
-                """INSERT OR REPLACE INTO daily_equity(account_id,day,currency,balance,floating,equity,cutoff,cutoff_utc_ms)
-                            VALUES(?,?,?,?,?,?,?,?)""",
-                values,
-            )
-            return balance, floating if complete else None, balance + floating if complete else None
+            return balance, floating, equity
+
+        return self.db.transaction(save)
 
     def curves(self, accounts, target=None, start=None, end=None):
         balances = defaultdict(lambda: [ZERO, ZERO])
@@ -316,7 +302,7 @@ class Reporting:
                 basis_day = start or (
                     local_day(acct["created"], zone) if acct["currency"] != currency else None
                 )
-                fx = self.store.rate(acct["currency"], currency, basis_day, conn=conn)
+                fx = self.store.rate(acct["currency"], currency, basis_day, conn=conn, require_history=True)
                 initial += number(acct["initial"]) * fx
                 cash = rows(conn.execute("SELECT * FROM cash WHERE account_id=?", (account_id,)))
                 transfers = {
@@ -335,29 +321,29 @@ class Reporting:
                         day = local_day(item["timestamp"], zone)
                         if end and day > end:
                             continue
-                        conversion = self.store.rate(acct["currency"], currency, day, conn=conn)
+                        conversion = self.store.rate(
+                            acct["currency"], currency, day, conn=conn, require_history=True
+                        )
                         balances[day][0] += number(item["amount"]) * conversion
-                history = rows(
-                    conn.execute(
-                        """SELECT e.*,t.currency,t.factor,t.direction FROM executions e
-                     JOIN trades t ON e.trade_id=t.id WHERE t.account_id=? AND t.deleted=0
-                     ORDER BY e.trade_id,e.timestamp_utc_ms,e.id""",
-                        (account_id,),
-                    )
+                ledger = AccountLedger(self.store)
+                cutoff = (
+                    datetime.combine(end + timedelta(days=1), time.min, tzinfo=zone)
+                    if end and end < date.max
+                    else None
                 )
-                groups = defaultdict(list)
-                for leg in history:
-                    leg["manual_slippage"] = leg["execution_type"].endswith("|手动滑点")
-                    groups[leg["trade_id"]].append(leg)
-                for legs in groups.values():
-                    first = legs[0]
-                    _, activity = calculate(legs, first["direction"], first["factor"])
-                    for timestamp, value in activity:
-                        day = local_day(timestamp, zone)
-                        if (end and day > end) or not value:
+                for trade, legs, _, activity in ledger.positions(conn, account_id, cutoff):
+                    for leg, event in zip(legs, activity, strict=True):
+                        day = local_day(event.timestamp, zone)
+                        if end and day > end:
                             continue
-                        conversion = self.store.rate(first["currency"], currency, day, conn=conn)
-                        balances[day][1] += value * conversion
+                        value = ledger.base_net(trade, leg, event, acct["currency"])
+                        if value is None:
+                            raise ValueError("缺少有效历史汇率，请核实并更正成交快照")
+                        if value:
+                            conversion = self.store.rate(
+                                acct["currency"], currency, day, conn=conn, require_history=True
+                            )
+                            balances[day][1] += value * conversion
         money = initial
         pnl = ZERO
         performance = []
@@ -380,6 +366,6 @@ class Reporting:
         return (
             beginning,
             performance,
-            drawdown([beginning, *(row[1] for row in performance)]),
+            drawdown([beginning, *(beginning + row[2] for row in performance)]),
             sharpe(returns),
         )
