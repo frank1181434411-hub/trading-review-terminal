@@ -301,7 +301,7 @@ def test_migrate_from_0006_without_manufacturing_snapshots(tmp_path):
     store = Store(db, tmp_path)
     assert db.migration_backup.is_file()
     with db.read() as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0007",)
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0008",)
         assert conn.execute("SELECT factor,finance_terms,result FROM trades").fetchone() == (
             "10",
             None,

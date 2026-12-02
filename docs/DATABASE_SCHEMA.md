@@ -8,3 +8,5 @@
 
 
 0007 增加主单合约与默认规则快照 `trades.finance_terms`、逐成交费用及换汇快照 `executions.finance_snapshot`、保存计算结果的 `executions.finance_result`、返佣列和资金流水换汇快照 `cash.fx_snapshot`。新增 `risk_stops` 记录移动止损，`finance_corrections` 保留授权修正的审计记录，`financial_verification_issues` 显示待核实的历史数据。已有记录保留原列值，新增快照字段留空。迁移继续使用启动时的 SQLite 一致性备份和 Alembic 事务。详见 [金融计算规则](CALCULATION_RULES.md)。
+
+0008 新增 `daily_valuations`。主键为账户及其自然日，记录账本币种、统计时区、两端的 UTC 毫秒、两套损益、资金流、其他权益、对账差额及估值异常。新增 `cash_corrections` 保留授权更正流水的原记录与修正记录。旧 `daily_equity` 数据留在原表，新的周期页使用 0008 快照。降级移除两张新增表，保留旧表和源账本。详见 [第五阶段计算说明](PERIOD_VALUATIONS.md)。

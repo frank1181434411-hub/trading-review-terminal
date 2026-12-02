@@ -16,6 +16,7 @@ from ..numeric import (
     MONEY,
     REQUIRED_MONEY,
     REQUIRED_POSITIVE,
+    POSITIVE,
     FieldError,
 )
 from .common import Form, Grid, button, confirm, form, guarded, message, ribbon
@@ -449,14 +450,22 @@ class Funds(QWidget):
     def __init__(self, host):
         super().__init__()
         self.host = host
+        self.entries = []
         layout = QVBoxLayout(self)
-        layout.addLayout(ribbon(button("新增资金流水", self.add), button("每日净值快照", self.snapshot)))
+        layout.addLayout(
+            ribbon(
+                button("新增资金流水", self.add),
+                button("更正资金流水", self.correct),
+                button("撤销资金流水", self.revoke),
+                button("每日净值快照", self.snapshot),
+            )
+        )
         self.grid = Grid(("编号", "UTC 时间", "类型", "净金额", "关联划转", "备注"))
         layout.addWidget(self.grid)
 
     def refresh(self):
         with self.host.store.db.read() as conn:
-            data = rows(
+            self.entries = rows(
                 conn.execute(
                     "SELECT * FROM cash WHERE account_id=? ORDER BY timestamp_utc_ms DESC,id DESC",
                     (self.host.account(),),
@@ -465,9 +474,68 @@ class Funds(QWidget):
         self.grid.fill(
             [
                 (r["id"], r["timestamp"], r["kind"], number(r["amount"]), r["transfer"], r["notes"])
-                for r in data
+                for r in self.entries
             ]
         )
+
+    def selected_cash(self):
+        key = self.grid.current()
+        return next((item for item in self.entries if item["id"] == key), None)
+
+    def correct(self):
+        row = self.selected_cash()
+        if not row:
+            return
+        if row["transfer"]:
+            message(self, "更正资金流水", "划转需先撤销两端，再按实际到账金额重新登记。")
+            return
+        evidence = json.loads(row["fx_snapshot"] or "{}")
+        original = number(evidence.get("original", row["amount"]))
+        if row["kind"] in {"入金", "出金"}:
+            original = abs(original)
+        account = self.host.account()
+        fields = [
+            ("timestamp", "正确时间（含 UTC 偏移）", row["timestamp"], None, utc),
+            ("amount", "正确原币金额", original, REQUIRED_MONEY),
+            ("currency", "原币", evidence.get("source", self.host.account_record()["currency"])),
+            ("rate", "更正入账汇率（可选）", "", POSITIVE),
+            ("day", "汇率日期（可选）", ""),
+            ("provenance", "汇率凭证（可选）", ""),
+            ("reason", "更正理由", ""),
+            ("authorized", "授权更正并重新计算相关日值", False, "bool"),
+        ]
+
+        def save(data):
+            fx = (
+                {key: data[key] for key in ("rate", "day", "provenance")}
+                if any(data[key] for key in ("rate", "day", "provenance"))
+                else None
+            )
+            if fx and not all(fx.values()):
+                raise ValueError("请同时填写费率、日期和来源")
+            self.host.store.change_cash(
+                account,
+                row["id"],
+                authorized=data["authorized"],
+                reason=data["reason"],
+                timestamp=data["timestamp"],
+                amount=data["amount"],
+                currency=data["currency"],
+                evidence=fx,
+            )
+
+        if form(self, "更正资金流水", fields, save):
+            self.refresh()
+
+    def revoke(self):
+        row = self.selected_cash()
+        if row and form(
+            self,
+            "撤销划转两端" if row["transfer"] else "撤销资金流水",
+            [("reason", "撤销理由", ""), ("authorized", "授权撤销并重新计算", False, "bool")],
+            lambda data: self.host.store.change_cash(self.host.account(), row["id"], remove=True, **data),
+        ):
+            self.refresh()
 
     def snapshot(self):
         account = self.host.account()

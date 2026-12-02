@@ -142,6 +142,7 @@ def import_executions(store, account, path, source, data, *, task=None):
 
     def insert(conn):
         count = 0
+        valuation_changes = {}
         for visited, (_, index, data) in enumerate(order):
             if visited % 100 == 0:
                 task.report(visited, len(order), "正在原子导入成交")
@@ -189,10 +190,18 @@ def import_executions(store, account, path, source, data, *, task=None):
                     (trade, source, ref),
                 ).fetchone():
                     continue
-                store.execution(trade, {**data, "source": source, "external_id": ref}, conn=conn)
+                store.execution(
+                    trade,
+                    {**data, "source": source, "external_id": ref},
+                    conn=conn,
+                    valuation_changes=valuation_changes,
+                )
                 count += 1
             except Exception as exc:
                 raise ValueError(f"第 {index} 行 {exc}") from exc
+        for key, day in valuation_changes.items():
+            task.check()
+            store.refresh_valuations(conn, key, day)
         task.commit_boundary()
         imported = store.timestamp()
         conn.execute(

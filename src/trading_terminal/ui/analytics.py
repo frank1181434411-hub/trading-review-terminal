@@ -9,17 +9,19 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QSplitter,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from ..daily_valuations import period_summary
 from ..ledger_finance import realized_return
 from ..calendars import archive_path, describe_session
 from ..finance import ZERO
 from ..periods import bounds
-from ..timebase import in_zone
+from ..timebase import in_zone, utc_ms
 from .common import Grid, button, combo, confirm, form, ribbon, show
 
 PERIOD_NODE = Qt.ItemDataRole.UserRole
@@ -37,7 +39,7 @@ VIEWS = (
     "年盈亏",
     "胜率走势",
     "盈亏分布",
-    "R 倍数分布",
+    "初始风险 R 倍数分布",
     "高频问题",
     "多空对比",
     "策略对比",
@@ -63,6 +65,25 @@ class Analytics(QWidget):
         self.included = None
         self.data = []
         self.curve = []
+        self.day_values = []
+        self.day_metrics = {}
+        self.summary_context = None
+        self.mode = combo([("Realized · 已实现", "realized"), ("MTM · 逐日盯市", "mtm")])
+        self.daily_grid = Grid(
+            (
+                "账本日",
+                "期初净值",
+                "期末净值",
+                "已实现净盈亏",
+                "盯市盈亏",
+                "期初浮动",
+                "期末浮动",
+                "净资金流",
+                "其他权益",
+                "对账差额",
+                "估值完整性",
+            )
+        )
         self.chart = pg.PlotWidget()
         self.chart.showGrid(x=False, y=True, alpha=0.16)
         self.chart.setMinimumHeight(260)
@@ -85,7 +106,10 @@ class Analytics(QWidget):
             self.tree.customContextMenuRequested.connect(self.period_menu)
             layout.addLayout(
                 ribbon(
-                    self.day, button("编辑总结 / 归档", self.edit_period), button("进入下一日", self.next_day)
+                    self.day,
+                    button("编辑总结 / 归档", self.edit_period),
+                    button("进入下一日", self.next_day),
+                    self.mode,
                 )
             )
         else:
@@ -95,15 +119,20 @@ class Analytics(QWidget):
                     button("维度筛选", self.filter),
                     button("清除筛选", self.clear_filters),
                     self.view,
+                    self.mode,
                 )
             )
         split = QSplitter(Qt.Orientation.Horizontal)
         split.addWidget(self.metrics)
-        split.addWidget(self.tree if period else self.chart)
+        self.detail_tabs = QTabWidget()
+        self.detail_tabs.addTab(self.tree if period else self.chart, "周期归档" if period else "交易图表")
+        self.detail_tabs.addTab(self.daily_grid, "逐日净值与对账")
+        split.addWidget(self.detail_tabs)
         split.setSizes([320, 790])
         layout.addWidget(split)
         self.day.dateChanged.connect(lambda _: self.refresh())
         self.view.currentIndexChanged.connect(lambda _: self.plot())
+        self.mode.currentIndexChanged.connect(self.change_mode)
         self.start = self.end = None
 
     def scope(self):
@@ -177,11 +206,13 @@ class Analytics(QWidget):
         self.data = []
         self.curve = []
         self.metrics.fill([])
+        self.daily_grid.fill([])
+        self.summary_context = None
         self.heading.setText("请先创建账户并登记交易。")
         if not accounts:
             self.plot() if not self.period else self.tree.clear()
             return
-        if self.host.reporting.large_scope(accounts):
+        if self.host.reporting.large_scope(accounts) or self.period == "年":
             self.heading.setText("正在后台计算统计…")
             self.scope_task = self.host.background(
                 "计算交易统计",
@@ -198,27 +229,56 @@ class Analytics(QWidget):
 
     def calculate_scope(self, scope, task=None):
         accounts, start, end, target, filters = scope
+        report = self.host.reporting
         archive = None
+        errors = []
+        data, curve, beginning, metrics = [], [], ZERO, {}
+        values, subtotal = [], period_summary([])
+        valuation_error = ""
+        realized = (None, None)
         try:
-            report = self.host.reporting
             if task:
-                task.report(0, 2, "正在汇总交易")
-            with report.db.read():
-                if self.period:
-                    archive = report.archive_entries(accounts[0], start, end)
+                task.report(0, 3, "正在准备逐日净值")
+            report.valuations(accounts, start, end, target)
+        except ValueError as exc:
+            valuation_error = str(exc)
+        with report.db.read() as conn:
+            if task:
+                task.report(1, 3, "正在汇总交易")
+            if not valuation_error:
+                values, subtotal = report.valuations(accounts, start, end, target, conn=conn)
+            if self.period:
+                archive = report.archive_entries(accounts[0], start, end)
+            try:
                 data = report.campaign_rows(accounts, start, end, target, filters)
                 metrics = report.report(data)
+            except ValueError as exc:
+                errors.append(str(exc))
+            try:
                 if task:
-                    task.report(1, 2, "正在计算资金曲线")
-                beginning, curve, (amount, fraction), sharpe = report.curves(accounts, target, start, end)
-            metrics["资金余额"] = curve[-1][1] if curve else beginning
-            metrics["已实现交易收益率"] = realized_return(curve[-1][2] if curve else ZERO, beginning)
-            metrics["已实现盈亏最大回撤"] = amount
-            metrics["已实现盈亏回撤率"] = fraction
-            metrics["夏普（有活动日）"] = sharpe
-            return (data, curve, beginning, metrics, archive), ""
-        except ValueError as exc:
-            return ([], [], ZERO, {}, archive), str(exc)
+                    task.report(2, 3, "正在计算资金曲线")
+                beginning, curve, (amount, fraction), sharpe_value = report.curves(
+                    accounts, target, start, end, before=utc_ms(self.host.store.timestamp()) + 1
+                )
+                metrics["资金余额"] = curve[-1][1] if curve else beginning
+                net = curve[-1][2] if curve else ZERO
+                realized = (net, realized_return(net, beginning))
+                metrics["已实现盈亏最大回撤"] = amount
+                metrics["已实现盈亏回撤率"] = fraction
+                metrics["夏普（有活动日）"] = sharpe_value
+            except ValueError as exc:
+                errors.append(str(exc))
+        return (
+            data,
+            curve,
+            beginning,
+            metrics,
+            archive,
+            values,
+            subtotal,
+            valuation_error,
+            realized,
+        ), "；".join(dict.fromkeys(errors))
 
     def show_scope(self, scope, version, result):
         if version != self.scope_version:
@@ -226,49 +286,126 @@ class Analytics(QWidget):
         self.scope_task = None
         accounts, start, end, target, filters = scope
         payload, error = result
-        if error:
+        if payload is None:
             self.heading.setText(error)
-            if self.period:
-                archive = payload[-1] if payload else None
-                self.archive_tree(archive or ([], []), start, end)
-            else:
-                self.plot()
+            self.plot() if not self.period else self.tree.clear()
             return
-        self.data, self.curve, self.beginning, metrics, archive = payload
+        (
+            self.data,
+            self.curve,
+            self.beginning,
+            metrics,
+            archive,
+            self.day_values,
+            self.day_metrics,
+            valuation_error,
+            realized,
+        ) = payload
         for name, metric, context in self.host.plugins.analysis_handlers("metric", self.data):
             try:
                 metrics[name] = metric(context)
             except Exception:
                 metrics[name] = "计算失败"
         currency = target or self.host.account_record().get("currency", "")
-        status = f"结算币 {currency}    ·    已关闭交易 {len(self.data)} 笔"
+        status = f"计价币 {currency}    ·    已关闭交易 {len(self.data)} 笔"
         if self.period:
             saved = self.host.reporting.period(accounts[0], self.period, self.day.date().toPython())
             status = f"{start} 至 {end}    ·    " + status
             if self.period == "日":
                 settings = self.host.store.setting("calendar", {})
-                status += "    ·    " + describe_session(
-                    start, settings.get("id"), settings.get("overrides", {})
+                status += (
+                    f"    ·    {describe_session(start, settings.get('id'), settings.get('overrides', {}))}"
                 )
             if saved:
                 status += f"    ·    {'已归档' if saved['archived'] else '可编辑'}\n{saved['summary']}"
-            self.archive_tree(archive, start, end)
+            self.archive_tree(archive or ([], []), start, end)
         else:
             if filters:
-                status += "    ·    已应用维度筛选（资金曲线按完整账户）"
+                status += "    ·    已应用维度筛选（逐日净值按完整账户）"
             if not self.data:
                 status += "    ·    当前范围暂无已关闭交易"
             self.plot()
-        self.heading.setText(status)
-        percentage = {"胜率", "亏损率", "保本率", "逻辑一致率", "已实现盈亏回撤率", "已实现交易收益率"}
-        self.metrics.fill(
+        if error:
+            status += "\n完整主单或资金统计 · " + error
+        if valuation_error:
+            status += "\n逐日净值 · " + valuation_error
+        self.summary_context = status, metrics, realized
+        keys = (
+            "day",
+            "opening_equity",
+            "closing_equity",
+            "realized",
+            "mtm",
+            "opening_unrealized",
+            "closing_unrealized",
+            "net_cash",
+            "other_equity",
+            "reconciliation",
+        )
+        self.daily_grid.fill(
             [
-                (name, f"{value:.2%}" if value is not None and name in percentage else value)
-                for name, value in metrics.items()
+                (
+                    *[row[key] if row[key] is not None else "N/A" for key in keys],
+                    "；".join(row["issues"]) if row["issues"] else "完整",
+                )
+                for row in self.day_values
             ],
             sort=False,
         )
+        self.render_metrics()
         self.host.store.emit("statistics_updated", accounts=accounts, count=len(self.data))
+
+    def change_mode(self):
+        self.detail_tabs.setCurrentIndex(1 if self.mode.currentData() == "mtm" else 0)
+        self.render_metrics()
+
+    def render_metrics(self):
+        if self.summary_context is None:
+            return
+        status, metrics, realized = self.summary_context
+        subtotal = self.day_metrics
+        mode = self.mode.currentData()
+        mtm = mode == "mtm"
+        name = "MTM · 逐日盯市" if mtm else "Realized · 已实现（含已入账当日成交）"
+        requested_end = self.selected_scope()[2]
+        completed = requested_end and self.day_values and self.day_values[-1]["day"] == requested_end
+        if not mtm and not completed:
+            subtotal = {**subtotal, "realized": realized[0], "realized_return": realized[1]}
+        if not subtotal["count"]:
+            coverage = "范围内无已结日快照"
+        else:
+            coverage = f"已结 {subtotal['count']} 日 · {subtotal['incomplete']} 日估值或对账不完整"
+            if requested_end and self.day_values[-1]["day"] < requested_end:
+                coverage += " · 周期后续日期尚未结日"
+        self.heading.setText(f"{name}    ·    {coverage}\n{status}")
+        summary_fields = [
+            ("期间盯市盈亏", "mtm") if mtm else ("期间已实现净盈亏", "realized"),
+            ("期间盯市收益率", "mtm_return") if mtm else ("期间已实现收益率", "realized_return"),
+            ("期初净值", "opening_equity"),
+            ("期末净值", "closing_equity"),
+            ("净资金流", "net_cash"),
+            ("其他权益变动", "other_equity"),
+            ("净值对账差额", "reconciliation"),
+        ]
+        percentage = {"胜率", "亏损率", "保本率", "逻辑一致率", "已实现盈亏回撤率", "已实现交易收益率"}
+        scores = [
+            (label, f"{value:.2%}" if "return" in key else value)
+            if (value := subtotal.get(key)) is not None
+            else (label, "N/A")
+            for label, key in summary_fields
+        ]
+        scores.extend(
+            (
+                "清仓主单净盈亏"
+                if label == "净盈亏"
+                else "平均 R（Initial 1R）"
+                if label == "平均 R"
+                else label,
+                f"{value:.2%}" if value is not None and label in percentage else value,
+            )
+            for label, value in metrics.items()
+        )
+        self.metrics.fill(scores, sort=False)
 
     def archive_tree(self, archive, start, end):
         entries, saved = archive
@@ -462,7 +599,7 @@ class Analytics(QWidget):
         if not self.data:
             return
         buckets = defaultdict(list)
-        if label in {"盈亏分布", "R 倍数分布"}:
+        if label in {"盈亏分布", "初始风险 R 倍数分布"}:
             import numpy as np
 
             field = "net" if label == "盈亏分布" else "r"

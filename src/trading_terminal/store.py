@@ -8,6 +8,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .accounting import configured_costs, currency_code, dated_rate, market_day, monetary_cost, opening_equity
+from .daily_valuations import DailyBook
 from .execution_terms import booked_rate, contract, historical_fx, snapshot, validated_fx
 from .finance import ZERO, number, planned_risk, post_executions, rounded, set_risk_ratios
 from .ledger_finance import AccountLedger, maximum_exposure
@@ -40,6 +41,7 @@ class Store:
         self.paths = WorkspacePaths(root)
         self.root = self.paths.root
         self.events = defaultdict(list)
+        self.daily = DailyBook(self)
         self.timestamp = (lambda: utc(clock.utcnow())) if clock else now
 
     def directory(self, key, *, create=False):
@@ -131,13 +133,18 @@ class Store:
                 ):
                     raise FieldError("currency", "已有交易或流水的账户不能更改基础结算货币")
                 current = conn.execute("SELECT initial,zone FROM accounts WHERE id=?", (key,)).fetchone()
-                if number(current[0]) != number(initial) or current[1] != zone:
-                    conn.execute("DELETE FROM daily_equity WHERE account_id=?", (key,))
+                basis_changed = (
+                    number(current[0]) != number(initial)
+                    or current[1] != zone
+                    or previous["currency"] != currency
+                )
                 conn.execute(
                     """UPDATE accounts SET name=?,kind=?,initial=?,currency=?,zone=?,
                                platform=?,fee=?,risk=?,notes=? WHERE id=?""",
                     (*values, key),
                 )
+                if basis_changed:
+                    self.refresh_valuations(conn, key)
                 event = "account_changed"
             if profile is not None:
                 identity = f"account-profile/{key}"
@@ -405,7 +412,35 @@ class Store:
         )
         return record["closed"], result.closed
 
-    def execution(self, trade, data, key=None, conn=None):
+    def refresh_valuations(self, conn, account, first=None):
+        self.daily.rebuild_existing(conn, account, first)
+        if first is None:
+            conn.execute("DELETE FROM daily_equity WHERE account_id=?", (account,))
+        else:
+            conn.execute(
+                "DELETE FROM daily_equity WHERE account_id=? AND day>=?", (account, first.isoformat())
+            )
+
+    def valuation_days_changed(self, conn, account, stamps, *, zone=None, batch=None):
+        if not stamps:
+            return
+        if zone is None:
+            zone = conn.execute("SELECT zone FROM accounts WHERE id=?", (account,)).fetchone()[0]
+        first = (
+            min(in_zone(stamp, zone).date() for stamp in stamps)
+            if all(known_legacy_ms(stamp) is not None for stamp in stamps)
+            else None
+        )
+        if batch is None:
+            self.refresh_valuations(conn, account, first)
+        elif account not in batch:
+            batch[account] = first
+        elif batch[account] is None or first is None:
+            batch[account] = None
+        else:
+            batch[account] = min(batch[account], first)
+
+    def execution(self, trade, data, key=None, conn=None, *, valuation_changes=None):
         dtype = data.get("execution_type") or ("开仓" if data["side"] == "open" else "主动平仓")
         dtype = dtype.removesuffix("|手动滑点")
         plain_type = dtype
@@ -675,17 +710,11 @@ class Store:
                     after = get(db, "SELECT * FROM executions WHERE id=?", (key,))
                     if after != previous_leg:
                         self.audit_finance(db, trade, "编辑成交", previous_leg, after)
-                db.execute(
-                    "DELETE FROM daily_equity WHERE account_id=? AND day>=?",
-                    (
-                        terms["account_id"],
-                        min(
-                            in_zone(values[0], terms["account_zone"]).date().isoformat(),
-                            in_zone(previous_leg["timestamp"], terms["account_zone"]).date().isoformat()
-                            if previous_leg and known_legacy_ms(previous_leg["timestamp"]) is not None
-                            else in_zone(values[0], terms["account_zone"]).date().isoformat(),
-                        ),
-                    ),
+                stamps = [values[0]]
+                if previous_leg:
+                    stamps.append(previous_leg["timestamp"])
+                self.valuation_days_changed(
+                    db, terms["account_id"], stamps, zone=terms["account_zone"], batch=valuation_changes
                 )
             except ValueError as exc:
                 if "平仓数量" in str(exc):
@@ -858,7 +887,14 @@ class Store:
                 dict(zip(("trade", "executions"), (record, legs))),
                 dict(zip(("trade", "executions"), self.details(trade, conn))),
             )
-            conn.execute("DELETE FROM daily_equity WHERE account_id=?", (record["account_id"],))
+            affected = (
+                ids
+                if terms is not None
+                else set().union(*(mapping or {} for mapping in (fx, charges, timestamps, quote_fx)))
+            )
+            stamps = [leg["timestamp"] for leg in legs if leg["id"] in affected]
+            stamps.extend(utc(stamp) for stamp in (timestamps or {}).values())
+            self.valuation_days_changed(conn, record["account_id"], stamps)
         self.emit("trade_updated", id=trade)
 
     def record_stop(self, trade, timestamp, price=None):
@@ -919,7 +955,8 @@ class Store:
                     value = number(data[field])
                     closing[field] = value * live / quantity
                     opening[field] = value - closing[field]
-            self.execution(trade, closing, conn=conn)
+            changed = {}
+            self.execution(trade, closing, conn=conn, valuation_changes=changed)
             account = get(conn, "SELECT * FROM accounts WHERE id=?", (record["account_id"],))
             local = in_zone(data["timestamp"], account["zone"])
             day_start = utc_ms(local.replace(hour=0, minute=0, second=0, microsecond=0))
@@ -936,7 +973,9 @@ class Store:
                 conn=conn,
                 opening_equity_value=equity,
             )
-            self.execution(reverse_trade, opening, conn=conn)
+            self.execution(reverse_trade, opening, conn=conn, valuation_changes=changed)
+            for key, start in changed.items():
+                self.refresh_valuations(conn, key, start)
         self.emit("trade_closed", id=trade)
         self.emit("trade_created", id=reverse_trade)
         self.emit("execution_added", id=reverse_trade)
@@ -948,10 +987,8 @@ class Store:
             conn.execute("DELETE FROM executions WHERE id=? AND trade_id=?", (leg, trade))
             self.recalculate(trade, conn)
             self.audit_finance(conn, trade, "删除成交", previous, None)
-            conn.execute(
-                "DELETE FROM daily_equity WHERE account_id=(SELECT account_id FROM trades WHERE id=?)",
-                (trade,),
-            )
+            account = get(conn, "SELECT account_id FROM trades WHERE id=?", (trade,))["account_id"]
+            self.valuation_days_changed(conn, account, [previous["timestamp"]])
         self.emit("trade_updated", id=trade)
 
     def set_risk(self, trade, risk, added):
@@ -970,10 +1007,8 @@ class Store:
     def delete(self, trade, deleted=True):
         with self.db.write() as conn:
             conn.execute("UPDATE trades SET deleted=? WHERE id=?", (int(deleted), trade))
-            conn.execute(
-                "DELETE FROM daily_equity WHERE account_id=(SELECT account_id FROM trades WHERE id=?)",
-                (trade,),
-            )
+            record, legs = self.details(trade, conn)
+            self.valuation_days_changed(conn, record["account_id"], [leg["timestamp"] for leg in legs])
         self.emit("trade_deleted" if deleted else "trade_updated", id=trade)
 
     def review(self, trade, stage, data, *, conn=None, templates=None):
@@ -1035,20 +1070,6 @@ class Store:
             if price <= 0:
                 raise ValueError("估值价格必须为正")
             conn.execute(
-                "DELETE FROM daily_equity WHERE account_id=? AND day>=?",
-                (
-                    record["account_id"],
-                    in_zone(
-                        timestamp,
-                        conn.execute(
-                            "SELECT zone FROM accounts WHERE id=?", (record["account_id"],)
-                        ).fetchone()[0],
-                    )
-                    .date()
-                    .isoformat(),
-                ),
-            )
-            conn.execute(
                 "INSERT OR REPLACE INTO mark_history(trade_id,timestamp,price,timestamp_utc_ms) VALUES(?,?,?,?)",
                 (trade, timestamp, str(price), instant),
             )
@@ -1059,6 +1080,7 @@ class Store:
                          WHERE marks.timestamp_utc_ms IS NULL OR excluded.timestamp_utc_ms>=marks.timestamp_utc_ms""",
                 (trade, str(price), timestamp, instant),
             )
+            self.valuation_days_changed(conn, record["account_id"], [timestamp])
         self.emit("trade_updated", id=trade)
 
     def setting(self, key, default=None, *, value=None):
@@ -1081,6 +1103,12 @@ class Store:
                 "INSERT OR REPLACE INTO fx_rates VALUES(?,?,?,?,?)",
                 (source, target, day.isoformat(), str(rate), provenance.strip()),
             )
+            affected = conn.execute(
+                "SELECT DISTINCT account_id FROM daily_valuations WHERE day>=?", (day.isoformat(),)
+            ).fetchall()
+            for (account,) in affected:
+                self.refresh_valuations(conn, account, day)
+        self.emit("valuation_changed")
 
     def rate(self, source, target, day=None, *, conn=None, require_history=False):
         if source == target:
@@ -1159,10 +1187,78 @@ class Store:
                         packed(evidence),
                     ),
                 )
-                conn.execute(
-                    "DELETE FROM daily_equity WHERE account_id=? AND day>=?",
-                    (identity, local_day.isoformat()),
+                self.refresh_valuations(conn, identity, local_day)
+        self.emit("valuation_changed", account=account)
+
+    def change_cash(
+        self,
+        account,
+        key,
+        *,
+        authorized=False,
+        reason="",
+        remove=False,
+        timestamp=None,
+        amount=None,
+        currency=None,
+        evidence=None,
+    ):
+        """Correct an individual flow, or revoke both entries of a linked transfer."""
+        if authorized is not True or not reason.strip():
+            raise ValueError("历史资金更正需要授权及理由")
+        with self.db.write() as conn:
+            old = get(conn, "SELECT * FROM cash WHERE id=? AND account_id=?", (key, account))
+            previous = [old]
+            revised = []
+            stamp = None
+            if old["transfer"]:
+                if not remove:
+                    raise ValueError("划转需撤销两端后重新登记")
+                previous = rows(
+                    conn.execute("SELECT * FROM cash WHERE transfer=? ORDER BY id", (old["transfer"],))
                 )
+            if remove:
+                conn.executemany("DELETE FROM cash WHERE id=?", [(row["id"],) for row in previous])
+            else:
+                acct = get(conn, "SELECT currency,zone FROM accounts WHERE id=?", (account,))
+                saved = json.loads(old["fx_snapshot"] or "{}")
+                stamp = utc(timestamp if timestamp is not None else old["timestamp"])
+                day = in_zone(stamp, acct["zone"]).date()
+                source = currency_code(currency) if currency else saved.get("source", acct["currency"])
+                original = number(saved.get("original", old["amount"])) if amount is None else number(amount)
+                if old["kind"] in {"入金", "出金"}:
+                    if amount is not None and original <= 0:
+                        raise ValueError("入金或出金更正请输入正数")
+                    original = abs(original) if old["kind"] == "入金" else -abs(original)
+                if evidence is not None:
+                    booking = validated_fx(evidence, source, acct["currency"], day.isoformat())
+                elif saved.get("source") == source and saved.get("requested_day") == day.isoformat():
+                    booking = saved
+                else:
+                    booking = historical_fx(conn, source, acct["currency"], day)
+                if booking.get("rate") is None:
+                    raise ValueError("缺少有效资金流水历史汇率")
+                conn.execute(
+                    "UPDATE cash SET timestamp=?,timestamp_utc_ms=?,amount=?,fx_snapshot=? WHERE id=?",
+                    (
+                        stamp,
+                        utc_ms(stamp),
+                        str(original * number(booking["rate"])),
+                        packed({**booking, "original": original}),
+                        key,
+                    ),
+                )
+                revised = [get(conn, "SELECT * FROM cash WHERE id=?", (key,))]
+            conn.execute(
+                "INSERT INTO cash_corrections(timestamp_utc_ms,reason,previous,revised) VALUES(?,?,?,?)",
+                (utc_ms(self.timestamp()), reason.strip(), packed(previous), packed(revised)),
+            )
+            for row in previous:
+                stamps = [row["timestamp"]]
+                if stamp is not None:
+                    stamps.append(stamp)
+                self.valuation_days_changed(conn, row["account_id"], stamps)
+        self.emit("valuation_changed", account=account)
 
     def trades(self, account, search="", status="active", offset=0, limit=100):
         clauses = {

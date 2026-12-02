@@ -219,7 +219,7 @@ def test_read_existing_0007_payload_and_mod_config(ledger, tmp_path):
         store = Store(reopened, tmp_path)
         ext = Extensions(store)
         with reopened.read() as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0007",)
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == ("0008",)
         assert reopened.migration_backup is None
         assert (store.details(key), store.reviews(key), ext.values(key), ext.images(key)) == baseline
         assert store.setting("mod/demo") == {"active": True}

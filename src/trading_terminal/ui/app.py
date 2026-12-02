@@ -138,6 +138,8 @@ class Window(QMainWindow):
             "data_imported",
             "period_archived",
             "period_reopened",
+            "valuation_changed",
+            "account_changed",
         ):
             self.store.events[event].append(lambda _: self.archive_changed.emit())
         self.nav.currentItemChanged.connect(self.navigate)
@@ -211,12 +213,12 @@ class Window(QMainWindow):
 
     def queue_archive_refresh(self):
         page = self.stacked.currentWidget()
-        if not self._closing and isinstance(page, Analytics) and page.period:
+        if not self._closing and isinstance(page, Analytics):
             self.archive_refresh.start()
 
     def refresh_archive(self):
         page = self.stacked.currentWidget()
-        if not self._closing and isinstance(page, Analytics) and page.period:
+        if not self._closing and isinstance(page, Analytics):
             page.refresh()
 
     def refresh(self):

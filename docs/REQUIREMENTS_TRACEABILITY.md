@@ -91,3 +91,15 @@
 | 截图、原子保存和旧账本可读 | `extensions.py`、`store.py` | 注入写入失败、批量图片失败、粘贴、导入、预览缩放、0007 原记录和 MOD 配置 |
 
 专项验收在 `test_review_stage4.py`。延用 0007 表结构，快照写入现有复盘和标签的 JSON。
+
+## 第五阶段
+
+| 需求 | 实现 | 验证 |
+| --- | --- | --- |
+| Realized 与 MTM 双口径、周期估值完整性 | `daily_valuations.py`、`periods.py`、`ui/analytics.py` | 手算跨日持仓、分批平仓、费用、缺标价和汇率、GUI 模式切换 |
+| 每日快照和自然日界线 | Alembic 0008、`daily_valuations.py` | 无成交日、跨月完整周、纽约 23/25 小时自然日 |
+| 资金流与联合账户对账 | `daily_valuations.py`、`store.py` | 入金出金、内部转账、跨币种期初期末及对账 |
+| 历史更正与原子重算 | `store.py`、`providers.py` | 改期、恢复、汇率更正、注入失败回滚、重复重算 |
+| 旧账本和可逆迁移 | Alembic 0008 | 0007 隔离账本、旧快照及设置保留、降回 0007 |
+
+专项验收见 `test_valuations_stage5.py`，计算口径见 [第五阶段计算说明](PERIOD_VALUATIONS.md)。

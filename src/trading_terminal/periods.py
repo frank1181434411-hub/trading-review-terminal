@@ -5,11 +5,12 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from .accounting import market_day
+from .daily_valuations import period_summary
 from .extensions import Extensions
 from .execution_terms import specs_for_trade
 from .finance import ZERO, drawdown, number, post_executions, ratio, sharpe, summarize, translated
 from .ledger_finance import AccountLedger, account_result
-from .store import get, rows, utc
+from .store import get, rows
 from .timebase import in_zone, utc_ms
 
 PERIODS = ("日", "周", "月", "年")
@@ -270,11 +271,13 @@ class Reporting:
         labels = Counter(tag for row in campaigns for tag in row["错误标签"])
         rules = Counter(RULE_STATUS.get(value, value) for row in campaigns for value in row["检定"])
         completed = rules["通过"] + rules["矛盾"]
+        maximum = [number(row["max_r"]) for row in campaigns if row.get("max_r") is not None]
         scores = [number(row["执行评分"]) for row in campaigns if row.get("执行评分")]
         report["逻辑一致率"] = ratio(number(rules["通过"]), completed)
         report["检定通过"] = rules["通过"]
         report["检定矛盾"] = rules["矛盾"]
         report["无法检定"] = rules["无法检定"]
+        report["平均 R（最大敞口）"] = ratio(sum(maximum, ZERO), len(maximum))
         report["平均执行评分"] = ratio(sum(scores, ZERO), len(scores))
         report["问题前五"] = "、".join(f"{tag} ({count})" for tag, count in labels.most_common(5))
         return report
@@ -325,36 +328,19 @@ class Reporting:
                     saved.append({**record, "first": first, "last": last})
         return [entries[key] for key in sorted(entries)], saved
 
+    def valuations(self, accounts, start=None, end=None, target=None, *, conn=None):
+        items = self.store.daily.range(accounts, start, end, target, conn=conn)
+        return (items, period_summary(items)) if items is not None else ([], period_summary([]))
+
     def daily_snapshot(self, account, day):
-        def save(conn):
-            acct = get(conn, "SELECT * FROM accounts WHERE id=?", (account,))
-            zone = ZoneInfo(acct["zone"])
-            start = datetime.combine(day, time.min, tzinfo=zone)
-            if day >= in_zone(self.store.timestamp(), zone).date():
-                raise ValueError("请选择已经结束的自然日")
-            cutoff = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
-            balance, floating = AccountLedger(self.store)._valuation(conn, acct, cutoff, utc_ms(start))
-            equity = balance + floating if balance is not None and floating is not None else None
-            if balance is not None:
-                conn.execute(
-                    """INSERT OR REPLACE INTO daily_equity(account_id,day,currency,balance,floating,equity,cutoff,cutoff_utc_ms)
-                               VALUES(?,?,?,?,?,?,?,?)""",
-                    (
-                        account,
-                        day.isoformat(),
-                        acct["currency"],
-                        str(balance),
-                        None if floating is None else str(floating),
-                        None if equity is None else str(equity),
-                        utc(cutoff),
-                        utc_ms(cutoff),
-                    ),
-                )
-            return balance, floating, equity
+        items, _ = self.valuations([account], day, day)
+        if not items:
+            raise ValueError("请选择已经结束的自然日")
+        row = items[0]
+        return row["closing_balance"], row["closing_unrealized"], row["closing_equity"]
 
-        return self.db.transaction(save)
-
-    def curves(self, accounts, target=None, start=None, end=None):
+    def curves(self, accounts, target=None, start=None, end=None, *, before=None):
+        latest = utc_ms(before) if before is not None else None
         balances = defaultdict(lambda: [ZERO, ZERO])
         initial = ZERO
         with self.db.read() as conn:
@@ -368,7 +354,12 @@ class Reporting:
                 )
                 fx = self.store.rate(acct["currency"], currency, basis_day, conn=conn, require_history=True)
                 initial += number(acct["initial"]) * fx
-                cash = rows(conn.execute("SELECT * FROM cash WHERE account_id=?", (account_id,)))
+                cash = rows(
+                    conn.execute(
+                        "SELECT * FROM cash WHERE account_id=? AND (? IS NULL OR timestamp_utc_ms<?)",
+                        (account_id, latest, latest),
+                    )
+                )
                 transfers = {
                     item["transfer"]
                     for item in cash
@@ -395,6 +386,8 @@ class Reporting:
                     if end and end < date.max
                     else None
                 )
+                if latest is not None:
+                    cutoff = min(latest, utc_ms(cutoff)) if cutoff is not None else latest
                 for trade, legs, _, activity in ledger.positions(conn, account_id, cutoff):
                     for leg, event in zip(legs, activity, strict=True):
                         day = local_day(event.timestamp, zone)

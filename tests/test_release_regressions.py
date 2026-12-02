@@ -98,7 +98,7 @@ def test_legacy_migration_preserves_basis_and_mod_settings(tmp_path):
     engine.dispose()
     new = Database(path)
     with new.read() as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0007",)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0008",)
         assert db.execute("SELECT locked_risk, basis_time FROM trades").fetchone() == ("80", TIME)
         assert json.loads(db.execute("SELECT fields FROM reviews").fetchone()[0])["事后总结"] == "保留"
         assert db.execute("SELECT key,value FROM plugin_data").fetchone() == ("key", "3")

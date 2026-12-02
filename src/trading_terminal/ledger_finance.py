@@ -16,7 +16,7 @@ from .finance import (
     translated,
     unrealized,
 )
-from .timebase import in_zone, utc_ms
+from .timebase import in_zone, known_legacy_ms, utc_ms
 
 
 def account_result(record, legs, base, result=None, postings=None):
@@ -66,6 +66,20 @@ def maximum_exposure(record, legs, postings, stops, initial, base):
     return highest if known_stop else None
 
 
+def mark_value(conn, trade, account, qty, average, price, day):
+    value = unrealized({"qty": qty, "average": average}, price, trade["direction"], trade["factor"])
+    if value in (None, ZERO):
+        return value
+    currency = trade["currency"]
+    terms = json.loads(trade["finance_terms"])["contract"] if trade["finance_terms"] else {}
+    quote = terms.get("quote") or currency
+    quote_fx = historical_fx(conn, quote, currency, day)["rate"]
+    base_fx = historical_fx(conn, currency, account["currency"], day)["rate"]
+    return (
+        value * number(quote_fx) * number(base_fx) if quote_fx is not None and base_fx is not None else None
+    )
+
+
 class AccountLedger:
     def __init__(self, store):
         self.store = store
@@ -99,7 +113,7 @@ class AccountLedger:
             return None
         return posting_net(converted_amounts(event, rate, base)) if event.original_costs else event.net * rate
 
-    def positions(self, conn, account, cutoff=None):
+    def positions(self, conn, account, cutoff=None, *, skip_unconfirmed=False):
         from .store import rows
 
         instant = utc_ms(cutoff) if cutoff is not None else None
@@ -112,6 +126,8 @@ class AccountLedger:
             )
         ):
             _, legs = self.store.details(trade["id"], conn)
+            if skip_unconfirmed and any(known_legacy_ms(leg["timestamp"]) is None for leg in legs):
+                continue
             if instant is not None:
                 legs = [leg for leg in legs if utc_ms(leg["timestamp"]) < instant]
             result, postings = post_executions(legs, trade["direction"], trade["factor"])
@@ -153,17 +169,10 @@ class AccountLedger:
                 ),
             ).fetchone()
             if mark:
-                value = unrealized(result.payload(), mark[0], trade["direction"], trade["factor"])
                 day = in_zone(mark[1], acct["zone"]).date()
-                currency = trade["currency"]
-                terms = json.loads(trade["finance_terms"])["contract"] if trade["finance_terms"] else {}
-                quote = terms.get("quote") or currency
-                quote_fx = historical_fx(conn, quote, currency, day)["rate"]
-                base_fx = historical_fx(conn, currency, acct["currency"], day)["rate"]
-                if quote_fx is not None and base_fx is not None:
-                    floating_total += value * number(quote_fx) * number(base_fx)
-                    continue
-                if not value:
+                value = mark_value(conn, trade, acct, result.qty, result.average, mark[0], day)
+                if value is not None:
+                    floating_total += value
                     continue
             floating_known = False
         return balance if balance_known else None, floating_total if floating_known else None
