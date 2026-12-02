@@ -79,3 +79,15 @@
 | 账户余额、逐笔损益、已清仓统计和 MTM | `ledger_finance.py`、`periods.py` | 资金流隔离、无行情、历史估值、零分母和回撤 |
 
 专项回归位于 `tests/test_financial_stage3.py`。规则及适用范围见 [金融计算规则](CALCULATION_RULES.md)。
+
+
+## 第四阶段
+
+| 需求 | 实现 | 验证 |
+| --- | --- | --- |
+| 四段复盘、Checklist 与评分标准快照 | `review_fields.py`、`extensions.py`、`ui/review_form.py`、`ui/trade_dialog.py` | 保存重开、模板修改停用、旧文本读取、GUI 评分说明 |
+| 动态检定及单一统计口径 | `extensions.py`、`periods.py` | 多空、边界容差、缺值、授权历史修正、修订模板后沿用快照 |
+| 周期树、跨月周、成交定位和历史重算 | `calendars.py`、`periods.py`、`ui/analytics.py` | 完整周与月内片段、分批入账、改期和删恢复、备注归档保留 |
+| 截图、原子保存和旧账本可读 | `extensions.py`、`store.py` | 注入写入失败、批量图片失败、粘贴、导入、预览缩放、0007 原记录和 MOD 配置 |
+
+专项验收在 `test_review_stage4.py`。延用 0007 表结构，快照写入现有复盘和标签的 JSON。

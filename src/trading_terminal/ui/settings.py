@@ -193,7 +193,20 @@ class Settings(QWidget):
             ("name", "名称 *", row.get("name")),
             ("active", "启用", row.get("active", True), "bool"),
             ("settings", '配置 JSON（字段示例 {"type":"数值","stage":2}）', row.get("config", "{}"), "long"),
-            ("reference", "字段类型参考", "、".join(FIELD_TYPES), "long"),
+            (
+                "reference",
+                "配置示例",
+                "\n".join(
+                    (
+                        "字段类型：" + "、".join(FIELD_TYPES),
+                        'Checklist {"items":["核对交易时段","已设止损"]}',
+                        '策略 {"checklist":"盘前检查"}',
+                        '评级标准 {"grades":{"A":"完全符合计划"},"scores":{"10":"完全按计划执行"}}',
+                        '数值检定 {"field":"first_entry","operator":"接近","target":"100","tolerance":"0.05"}',
+                    )
+                ),
+                "long",
+            ),
         ]
         dialog = Form(
             self,

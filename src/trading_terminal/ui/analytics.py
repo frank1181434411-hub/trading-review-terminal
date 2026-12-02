@@ -1,5 +1,5 @@
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pyqtgraph as pg
@@ -19,7 +19,13 @@ from ..ledger_finance import realized_return
 from ..calendars import archive_path, describe_session
 from ..finance import ZERO
 from ..periods import bounds
+from ..timebase import in_zone
 from .common import Grid, button, combo, confirm, form, ribbon, show
+
+PERIOD_NODE = Qt.ItemDataRole.UserRole
+TRADE_NODE = Qt.ItemDataRole.UserRole + 1
+LEG_NODE = Qt.ItemDataRole.UserRole + 2
+DAY_LEGS = Qt.ItemDataRole.UserRole + 3
 
 VIEWS = (
     "累计交易盈亏",
@@ -37,7 +43,7 @@ VIEWS = (
     "策略对比",
     "品种对比",
     "评级分布",
-    "逻辑一致率",
+    "检定结果计数",
     "盈亏日历",
 )
 
@@ -192,11 +198,14 @@ class Analytics(QWidget):
 
     def calculate_scope(self, scope, task=None):
         accounts, start, end, target, filters = scope
+        archive = None
         try:
             report = self.host.reporting
             if task:
                 task.report(0, 2, "正在汇总交易")
             with report.db.read():
+                if self.period:
+                    archive = report.archive_entries(accounts[0], start, end)
                 data = report.campaign_rows(accounts, start, end, target, filters)
                 metrics = report.report(data)
                 if task:
@@ -207,9 +216,9 @@ class Analytics(QWidget):
             metrics["已实现盈亏最大回撤"] = amount
             metrics["已实现盈亏回撤率"] = fraction
             metrics["夏普（有活动日）"] = sharpe
-            return (data, curve, beginning, metrics), ""
+            return (data, curve, beginning, metrics, archive), ""
         except ValueError as exc:
-            return None, str(exc)
+            return ([], [], ZERO, {}, archive), str(exc)
 
     def show_scope(self, scope, version, result):
         if version != self.scope_version:
@@ -219,9 +228,13 @@ class Analytics(QWidget):
         payload, error = result
         if error:
             self.heading.setText(error)
-            self.plot() if not self.period else self.tree.clear()
+            if self.period:
+                archive = payload[-1] if payload else None
+                self.archive_tree(archive or ([], []), start, end)
+            else:
+                self.plot()
             return
-        self.data, self.curve, self.beginning, metrics = payload
+        self.data, self.curve, self.beginning, metrics, archive = payload
         for name, metric, context in self.host.plugins.analysis_handlers("metric", self.data):
             try:
                 metrics[name] = metric(context)
@@ -239,7 +252,7 @@ class Analytics(QWidget):
                 )
             if saved:
                 status += f"    ·    {'已归档' if saved['archived'] else '可编辑'}\n{saved['summary']}"
-            self.archive_tree()
+            self.archive_tree(archive, start, end)
         else:
             if filters:
                 status += "    ·    已应用维度筛选（资金曲线按完整账户）"
@@ -257,30 +270,65 @@ class Analytics(QWidget):
         )
         self.host.store.emit("statistics_updated", accounts=accounts, count=len(self.data))
 
-    def archive_tree(self):
+    def archive_tree(self, archive, start, end):
+        entries, saved = archive
         self.tree.clear()
         nodes = {(): self.tree.invisibleRootItem()}
-        for row in self.data:
-            path = tuple(archive_path(row["date"]))
-            for size in range(1, 5):
+        records = {(item["kind"], item["first"]): item for item in saved}
+
+        def branch(day, depth=4):
+            path = archive_path(day)
+            for size, kind in enumerate("年月周日"[:depth], 1):
                 prefix = path[:size]
                 if prefix not in nodes:
-                    node = QTreeWidgetItem(nodes[prefix[:-1]], [prefix[-1]])
+                    first, _ = bounds(day, kind)
+                    record = records.get((kind, first))
+                    title = prefix[-1]
+                    if record is not None:
+                        title += " · 已归档" if record["archived"] else " · 有备注"
+                    node = QTreeWidgetItem(nodes[prefix[:-1]], [title])
+                    node.setData(0, PERIOD_NODE, (kind, day.isoformat()))
+                    if record:
+                        node.setToolTip(0, "\n".join(filter(None, (record["summary"], record["notes"]))))
                     nodes[prefix] = node
-                    node.setData(
-                        0, Qt.ItemDataRole.UserRole + 2, ("年月周日"[size - 1], row["date"].isoformat())
-                    )
-                    if size == 4:
-                        node.setData(0, Qt.ItemDataRole.UserRole, row["date"].isoformat())
-            trade = QTreeWidgetItem(nodes[path], [f"#{row['id']} · {row['code']} · {show(row['net'])}"])
+            return nodes[path[:depth]]
+
+        # Archived weeks can be reached from each month fragment. Their saved period key is shared.
+        for record in sorted(saved, key=lambda item: (item["first"], item["kind"])):
+            anchor = max(start, record["first"])
+            depth = "年月周日".index(record["kind"]) + 1
+            branch(anchor, depth)
+            if record["kind"] == "周":
+                _, month_end = bounds(anchor, "月")
+                last = min(end, record["last"])
+                if last > month_end:
+                    branch(month_end + timedelta(days=1), depth)
+        amounts = {row["id"]: row["net"] for row in self.data}
+        for day, key, code, closed, legs in entries:
+            caption = f"#{key} · {code}"
+            caption += f" · 清仓 {show(amounts.get(key))}" if closed else " · 当日成交"
+            trade = QTreeWidgetItem(branch(day), [caption])
             trade.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
-            trade.setData(0, Qt.ItemDataRole.UserRole + 1, row["id"])
+            trade.setData(0, TRADE_NODE, key)
+            if not closed:
+                trade.setData(0, DAY_LEGS, legs)
+        root = self.tree.invisibleRootItem()
+        self.sort_archive_children(root)
+
+    @staticmethod
+    def sort_archive_children(parent):
+        parent.sortChildren(0, Qt.SortOrder.AscendingOrder)
+        for index in range(parent.childCount()):
+            Analytics.sort_archive_children(parent.child(index))
 
     def period_menu(self, point):
         node = self.tree.itemAt(point)
         if not self.host.account():
             return
-        data = node.data(0, Qt.ItemDataRole.UserRole + 2) if node else None
+        data = None
+        while node and not data:
+            data = node.data(0, PERIOD_NODE)
+            node = node.parent()
         kind, stamp = data or (self.period, self.day.date().toPython().isoformat())
         day = date.fromisoformat(stamp)
         menu = QMenu(self)
@@ -302,7 +350,7 @@ class Analytics(QWidget):
 
     def reopen_period(self, kind, day, record):
         if confirm(self, "撤销归档", f"重新打开 {day} 所属的{kind}度复盘并保留已有内容？"):
-            self.host.reporting.period(self.host.account(), kind, day, {**record, "archived": False})
+            self.host.reporting.period(self.host.account(), kind, day, {"archived": False})
             self.refresh()
 
     def backfill(self, day):
@@ -310,21 +358,37 @@ class Analytics(QWidget):
         self.refresh()
 
     def load_legs(self, item):
-        trade = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        trade = item.data(0, TRADE_NODE)
         if trade and item.childCount() == 0:
             _, legs = self.host.store.details(trade)
+            subset = item.data(0, DAY_LEGS)
             for leg in legs:
-                QTreeWidgetItem(item, [f"{leg['timestamp']}  {leg['side']}  {leg['qty']} @ {leg['price']}"])
+                if subset is not None and leg["id"] not in subset:
+                    continue
+                action = "开仓 / 加仓" if leg["side"] == "open" else "减仓 / 平仓"
+                try:
+                    when = in_zone(leg["timestamp"], self.host.zone()).isoformat(sep=" ", timespec="seconds")
+                except ValueError:
+                    when = leg["timestamp"]
+                child = QTreeWidgetItem(item, [f"{when}  {action}  {leg['qty']} @ {leg['price']}"])
+                child.setData(0, TRADE_NODE, trade)
+                child.setData(0, LEG_NODE, leg["id"])
 
     def go_to_day(self, item):
-        day = item.data(0, Qt.ItemDataRole.UserRole)
-        if day:
-            self.day.setDate(qdate(date.fromisoformat(day)))
-        key = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        period = item.data(0, PERIOD_NODE)
+        if period:
+            kind, stamp = period
+            self.open_period(kind, date.fromisoformat(stamp))
+            return
+        key = item.data(0, TRADE_NODE)
         if key:
             from .trade_dialog import TradeDialog
 
-            TradeDialog(self.host.journal, key).exec()
+            dialog = TradeDialog(self.host.journal, key)
+            leg = item.data(0, LEG_NODE)
+            if leg is not None:
+                dialog.locate_execution(leg)
+            dialog.exec()
             self.refresh()
 
     def edit_period(self):
@@ -407,7 +471,7 @@ class Analytics(QWidget):
                 hist, edges = np.histogram(numbers, bins="auto")
                 self.series([(f"{edge:.3g}", count) for edge, count in zip(edges, hist)], bars=True)
             return
-        if label in {"高频问题", "评级分布", "逻辑一致率"}:
+        if label in {"高频问题", "评级分布", "检定结果计数"}:
             if label == "高频问题":
                 counts = Counter(tag for r in self.data for tag in r["错误标签"]).most_common(5)
             elif label == "评级分布":

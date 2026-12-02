@@ -976,40 +976,44 @@ class Store:
             )
         self.emit("trade_deleted" if deleted else "trade_updated", id=trade)
 
-    def review(self, trade, stage, data):
-        if set(data) - set(STAGES[stage]):
+    def review(self, trade, stage, data, *, conn=None, templates=None):
+        if stage not in STAGES or set(data) - set(STAGES[stage]):
             raise ValueError("复盘字段无效")
         for key in ("事前评级", "事后评级"):
             if data.get(key) and data[key] not in tuple("ABCDEFG"):
                 raise ValueError("评级必须在 A–G 之间")
         for key in ("目标开仓价格", "预设止损", "预设止盈", "计划仓位"):
-            if data.get(key) and number(data[key]) <= 0:
+            if data.get(key) not in (None, "") and number(data[key]) <= 0:
                 raise ValueError(f"{key}必须为正")
         score = data.get("执行评分")
-        if score and not 1 <= number(score) <= 10:
+        if score not in (None, "") and not 1 <= number(score) <= 10:
             raise ValueError("执行评分必须在 1–10 之间")
-        with self.db.write() as conn:
-            conn.execute(
+        with self.using(conn) as db:
+            if templates is None:
+                previous = self.reviews(trade, db).get(stage, {})
+                templates = {key: previous[key] for key in ("_checklist", "_rating") if key in previous}
+            db.execute(
                 """INSERT INTO reviews VALUES (?,?,?) ON CONFLICT(trade_id,stage)
                             DO UPDATE SET fields=excluded.fields""",
-                (trade, stage, packed(data)),
+                (trade, stage, packed({**data, **templates})),
             )
             if stage == 2:
-                existing = conn.execute(
+                existing = db.execute(
                     "SELECT finance_terms,basis_time FROM trades WHERE id=?", (trade,)
                 ).fetchone()
                 if existing[0] or not existing[1]:
-                    self.recalculate(trade, conn)
-        self.emit("trade_updated", id=trade)
+                    self.recalculate(trade, db)
+        if conn is None:
+            self.emit("trade_updated", id=trade)
 
-    def reviews(self, trade):
-        with self.db.read() as conn:
-            return {
-                stage: json.loads(fields)
-                for stage, fields in conn.execute(
-                    "SELECT stage,fields FROM reviews WHERE trade_id=?", (trade,)
-                )
-            }
+    def reviews(self, trade, conn=None):
+        if conn is None:
+            with self.db.read() as db:
+                return self.reviews(trade, db)
+        return {
+            stage: json.loads(fields)
+            for stage, fields in conn.execute("SELECT stage,fields FROM reviews WHERE trade_id=?", (trade,))
+        }
 
     def mark(self, trade, price=None, timestamp=None):
         if price is None:

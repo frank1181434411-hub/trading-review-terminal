@@ -10,14 +10,15 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QLabel,
+    QComboBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from ..extensions import Extensions
+from ..extensions import Extensions, RULE_FIELDS
 from ..finance import execution_slippage, number, post_executions, unrealized
-from ..review_fields import STAGES
+from ..review_fields import STAGES, entry_deviation
 from ..numeric import DecimalField, MONEY, NONNEGATIVE, POSITIVE, REQUIRED_POSITIVE, RISK, SCORE
 from ..timebase import as_utc, in_zone, known_legacy_ms, utc, utc_ms
 from ..reports_import import aware_local
@@ -27,6 +28,11 @@ from .common import Form, Grid, button, combo, confirm, form, guarded, message, 
 
 from .image_view import preview as preview_image
 from .tag_picker import TagPicker
+from .review_form import ReviewForm, template_cell
+
+
+def metric(value):
+    return show(value) if value not in (None, "") else "N/A"
 
 
 class TradeDialog(QDialog):
@@ -101,10 +107,15 @@ class TradeDialog(QDialog):
         QShortcut(QKeySequence.StandardKey.Paste, panel.parentWidget(), activated=self.paste)
         panel = self.tab("扩展字段和标签")
         self.values = Grid(("定义编号", "类别", "名称", "内容", "检定结果"))
+        self.values.doubleClicked.connect(lambda _: self.edit_rule(self.values.current()))
+        self.rule_summary = QLabel()
+        self.rule_summary.setWordWrap(True)
+        self.values.currentCellChanged.connect(lambda *_: self.show_rule_detail())
         panel.addLayout(
             ribbon(button("添加 / 编辑扩展字段或标签", self.assign), button("解除关联", self.detach))
         )
         panel.addWidget(self.values)
+        panel.addWidget(self.rule_summary)
         self.refresh()
 
     def tab(self, title):
@@ -115,6 +126,7 @@ class TradeDialog(QDialog):
     def refresh(self):
         self.record, self.legs = self.store.details(self.key)
         value = json.loads(self.record["result"])
+        fields = self.store.reviews(self.key)
         unknown_times = any(known_legacy_ms(leg["timestamp"]) is None for leg in self.legs)
         discrepancy = ""
         if not unknown_times:
@@ -155,13 +167,24 @@ class TradeDialog(QDialog):
             valuation += "\n账户币净盈亏不可用，请核对历史汇率"
         if unknown_times:
             valuation += "\n历史成交时区未确认，已有汇总为历史缓存。编辑对应成交可更正时间。"
+        deviation = (
+            value.get("slippage")
+            if any(
+                leg["reference"] not in (None, "") or leg["manual_slippage"] or number(leg["slippage"])
+                for leg in self.legs
+            )
+            else None
+        )
+        planned_deviation = entry_deviation(fields.get(2, {}), value, self.record["direction"])
         self.summary.setText(
             f"持仓 {value.get('qty', '0')}    毛盈亏 {value.get('gross', '0')}    "
-            f"净盈亏 {value.get('net', '0')} {self.record['currency']}    "
-            f"初始 R {show(value.get('r'))}    最大风险 R {show(value.get('max_r'))}{discrepancy}\n"
+            f"净盈亏 {metric(value.get('net') if self.legs else None)} {self.record['currency']}    "
+            f"实际 R（Initial 1R）{metric(value.get('r') if self.legs else None)}    "
+            f"最大风险 R {metric(value.get('max_r') if self.legs else None)}{discrepancy}\n"
             f"初始计划风险 {show(value.get('risk', self.record['initial_risk']))}    "
             f"最大计划风险 {show(value.get('maximum_risk'))}    开仓净值 {show(self.record['opening_equity'])}\n"
-            f"计划盈亏比 {show(value.get('planned_ratio'))}{valuation}"
+            f"计划盈亏比 {metric(value.get('planned_ratio'))}    "
+            f"执行偏差（首笔相对计划，价格差）{metric(planned_deviation)}    滑点 {metric(deviation)}{valuation}"
         )
         zone = self.host.zone()
         self.executions.fill(
@@ -187,29 +210,53 @@ class TradeDialog(QDialog):
             ],
             sort=False,
         )
-        fields = self.store.reviews(self.key)
         for stage, names in STAGES.items():
             getattr(self, f"stage{stage}").fill(
-                [(k, fields.get(stage, {}).get(k)) for k in names], sort=False
+                [(k, template_cell(fields.get(stage, {}), k)) for k in names], sort=False
             )
         self.images.fill([(r["id"], r["stage"], r["filename"]) for r in self.ext.images(self.key)])
         definitions = {item["id"]: item for item in self.store.list("definitions")}
+        self.rule_details = {}
         data = []
         for definition, value in self.ext.values(self.key).items():
             item = definitions[definition]
-            outcome = (
-                self.ext.rule_result(self.record, self.legs, value) if item["kind"] == "数值检定" else None
-            )
+            detail = None
+            if item["kind"] == "数值检定":
+                detail = self.ext.rule_detail(self.record, self.legs, value, item["name"])
+                self.rule_details[definition] = detail
             data.append(
                 (
                     definition,
                     item["kind"],
-                    item["name"],
-                    value,
-                    f"{outcome[1]} · 实际 {show(outcome[0])}" if outcome else "",
+                    detail.name if detail else item["name"],
+                    value.get("notes", "") if detail else value,
+                    detail.status if detail else "",
                 )
             )
         self.values.fill(data)
+        self.show_rule_detail()
+
+    def show_rule_detail(self):
+        detail = getattr(self, "rule_details", {}).get(self.values.current())
+        self.rule_summary.setText(self.rule_text(detail) if detail else "")
+
+    @staticmethod
+    def rule_text(detail):
+        label = RULE_FIELDS.get(detail.field, detail.field)
+        direction = {1: "做多", -1: "做空"}.get(detail.direction, "方向缺失")
+        return (
+            f"{detail.name} · {detail.status} · {direction}\n{label} {metric(detail.actual)}，"
+            f"目标 {metric(detail.target)}，容差 {metric(detail.tolerance)}。{detail.reason}"
+        )
+
+    def locate_execution(self, key):
+        self.tabs.setCurrentIndex(0)
+        for row in range(self.executions.rowCount()):
+            item = self.executions.item(row, 0)
+            if item.value == key:
+                self.executions.selectRow(row)
+                self.executions.scrollToItem(item)
+                return
 
     def execution(self, key):
         leg = next((row for row in self.legs if row["id"] == key), {})
@@ -439,7 +486,9 @@ class TradeDialog(QDialog):
             self.refresh()
 
     def review(self, stage):
-        existing = self.store.reviews(self.key).get(stage, {})
+        saved = self.store.reviews(self.key)
+        existing = saved.get(stage, {})
+        templates = self.ext.review_templates()
         options = {
             "事前评级": ("", *tuple("ABCDEFG")),
             "事后评级": ("", *tuple("ABCDEFG")),
@@ -452,18 +501,17 @@ class TradeDialog(QDialog):
             "MAE": DecimalField(),
             "MFE": DecimalField(),
         }
-        for kind, field in (("策略", "策略名称"), ("Checklist", "Checklist")):
-            values = [
-                row["name"] for row in self.store.list("definitions") if row["kind"] == kind and row["active"]
-            ]
-            if values:
-                options[field] = tuple(dict.fromkeys(("", *values, existing.get(field, ""))))
-        if form(
-            self,
-            "编辑复盘",
-            [(name, name, existing.get(name, ""), options.get(name, "long")) for name in STAGES[stage]],
-            lambda d: self.store.review(self.key, stage, d),
-        ):
+        strategies = [row["name"] for row in templates["策略"]]
+        if strategies:
+            options["策略名称"] = tuple(dict.fromkeys(("", *strategies, existing.get("策略名称", ""))))
+        fields = [
+            (name, name, existing.get(name, ""), options.get(name, "long"))
+            for name in STAGES[stage]
+            if name != "Checklist" or not existing.get("_checklist")
+        ]
+        dialog = ReviewForm(self, fields, stage, saved, templates)
+        dialog.action = lambda values: dialog.save(self.ext, self.key, stage, values)
+        if dialog.exec():
             self.refresh()
 
     def assign(self):
@@ -483,35 +531,8 @@ class TradeDialog(QDialog):
         config = json.loads(row["config"])
         value = self.ext.values(self.key).get(definition_id, config.get("default"))
         if row["kind"] == "数值检定":
-            value = value or {}
-            rule = value.get("rule", config)
-            actual, outcome = self.ext.rule_result(self.record, self.legs, {**value, "rule": rule})
-            fields = [
-                (
-                    "target",
-                    f"目标（实际 {show(actual)}，{outcome}）",
-                    value.get("target", config.get("target")),
-                    DecimalField(),
-                ),
-                ("applicable", "适用", value.get("applicable", True), "bool"),
-                (
-                    "notes",
-                    f"{config.get('operator', '接近')} · 容差 {config.get('tolerance', 0)} · 说明",
-                    value.get("notes", ""),
-                    "long",
-                ),
-            ]
-            fields.append(("tolerance", "检定容差", rule.get("tolerance", "0"), NONNEGATIVE))
-            if config.get("field", "first_entry") in {"first_entry", "entry"}:
-                fields.append(
-                    (
-                        "field",
-                        "参考开仓价",
-                        rule.get("field", "first_entry"),
-                        [("首笔开仓价", "first_entry"), ("加权开仓均价", "entry")],
-                    )
-                )
-            form(self, row["name"], fields, lambda d: self.ext.assign(self.key, definition_id, d))
+            self.edit_rule(definition_id)
+            return
         elif row["kind"] in {"正确标签", "错误标签"}:
             guarded(self, lambda: self.ext.assign(self.key, definition_id, True))
         else:
@@ -536,6 +557,52 @@ class TradeDialog(QDialog):
             )
         self.refresh()
 
+    def edit_rule(self, definition_id):
+        row = next(
+            (
+                row
+                for row in self.store.list("definitions")
+                if row["id"] == definition_id and row["kind"] == "数值检定"
+            ),
+            None,
+        )
+        if row is None:
+            return
+        value = self.ext.values(self.key).get(definition_id) or {}
+        rule = dict(value.get("rule") or json.loads(row["config"]))
+        rule.setdefault("name", row["name"])
+        rule.setdefault("field", "first_entry")
+        fields = [
+            ("target", "目标阈值", value.get("target", rule.get("target")), DecimalField()),
+            ("tolerance", "容差", rule.get("tolerance", "0"), NONNEGATIVE),
+            ("applicable", "适用", value.get("applicable", True), "bool"),
+            ("notes", "说明", value.get("notes", ""), "long"),
+        ]
+        if rule["field"] in {"first_entry", "entry"}:
+            comparison = [(RULE_FIELDS[field], field) for field in ("first_entry", "entry")]
+            fields.insert(2, ("field", "实际比较字段", rule["field"], comparison))
+        dialog = Form(self, rule["name"], fields)
+        preview = QLabel()
+        preview.setWordWrap(True)
+        dialog.layout().insertWidget(1, preview)
+
+        def update():
+            inputs = dialog.data(validate=False)
+            current = {**rule, "field": inputs.get("field", rule["field"]), "tolerance": inputs["tolerance"]}
+            preview.setText(
+                self.rule_text(self.ext.rule_detail(self.record, self.legs, {**inputs, "rule": current}))
+            )
+
+        for key in ("target", "tolerance"):
+            dialog.fields[key].textChanged.connect(update)
+        dialog.fields["applicable"].toggled.connect(update)
+        if isinstance(dialog.fields.get("field"), QComboBox):
+            dialog.fields["field"].currentIndexChanged.connect(update)
+        update()
+        dialog.action = lambda values: self.ext.assign(self.key, definition_id, values, expected_rule=rule)
+        if dialog.exec():
+            self.refresh()
+
     def detach(self):
         definition = self.values.current()
         if definition and confirm(self, "解除关联", "移除此交易的扩展字段值或标签？"):
@@ -551,9 +618,7 @@ class TradeDialog(QDialog):
         stage = self.stage.currentData()
 
         def work(task):
-            for index, path in enumerate(paths):
-                task.report(index, len(paths), "正在导入截图")
-                self.ext.add_image(self.key, stage, path)
+            self.ext.add_images(self.key, stage, paths, task)
 
         self.host.background(
             "导入截图", work, lambda _: self.refresh(), modal=True, with_task=True, on_error=self.refresh

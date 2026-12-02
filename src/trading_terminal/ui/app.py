@@ -8,6 +8,7 @@ from PySide6.QtCore import (
     QLocale,
     QLockFile,
     QSignalBlocker,
+    Signal,
     QTimer,
     QTranslator,
     Qt,
@@ -47,6 +48,8 @@ TITLE = "全市场交易复盘与策略回测终端"
 
 
 class Window(QMainWindow):
+    archive_changed = Signal()
+
     def __init__(self, root, safe=False, *, database=None, calibrate=False):
         super().__init__()
         self.paths = WorkspacePaths(root)
@@ -123,6 +126,20 @@ class Window(QMainWindow):
         layout.addWidget(left)
         layout.addWidget(center, 1)
         self.setCentralWidget(root_widget)
+        self.archive_refresh = QTimer(self, singleShot=True, interval=0)
+        self.archive_refresh.timeout.connect(self.refresh_archive)
+        self.archive_changed.connect(self.queue_archive_refresh, Qt.ConnectionType.QueuedConnection)
+        for event in (
+            "trade_created",
+            "execution_added",
+            "trade_closed",
+            "trade_updated",
+            "trade_deleted",
+            "data_imported",
+            "period_archived",
+            "period_reopened",
+        ):
+            self.store.events[event].append(lambda _: self.archive_changed.emit())
         self.nav.currentItemChanged.connect(self.navigate)
         self.account_picker.currentIndexChanged.connect(self.switch_account)
         self.update_theme()
@@ -191,6 +208,16 @@ class Window(QMainWindow):
         self.journal.offset = self.positions.offset = 0
         self.update_clock()
         self.refresh()
+
+    def queue_archive_refresh(self):
+        page = self.stacked.currentWidget()
+        if not self._closing and isinstance(page, Analytics) and page.period:
+            self.archive_refresh.start()
+
+    def refresh_archive(self):
+        page = self.stacked.currentWidget()
+        if not self._closing and isinstance(page, Analytics) and page.period:
+            page.refresh()
 
     def refresh(self):
         page = self.stacked.currentWidget()

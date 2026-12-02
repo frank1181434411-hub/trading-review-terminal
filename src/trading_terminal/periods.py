@@ -13,6 +13,14 @@ from .store import get, rows, utc
 from .timebase import in_zone, utc_ms
 
 PERIODS = ("日", "周", "月", "年")
+RULE_STATUS = {
+    "一致": "通过",
+    "通过": "通过",
+    "矛盾": "矛盾",
+    "数据不足": "无法检定",
+    "不适用": "无法检定",
+    "无法检定": "无法检定",
+}
 
 
 def bounds(day, kind):
@@ -34,6 +42,8 @@ def matches(candidate, filters):
             continue
         value = candidate["扩展字段"].get(key[6:]) if key.startswith("field/") else candidate.get(key)
         if isinstance(value, list):
+            if key == "检定":
+                expected = RULE_STATUS.get(expected, expected)
             if str(expected).casefold() not in {str(item).casefold() for item in value}:
                 return False
         elif key in {"执行评分", "direction"}:
@@ -107,21 +117,23 @@ class Reporting:
                 )
                 return found[0] if found else {}
         with self.db.write() as conn:
-            existing = conn.execute(
-                "SELECT archived FROM periods WHERE account_id=? AND kind=? AND start=?", key
-            ).fetchone()
+            existing = rows(
+                conn.execute("SELECT * FROM periods WHERE account_id=? AND kind=? AND start=?", key)
+            )
+            previous = existing[0] if existing else {}
+            values = {**previous, **values}
+            archived = bool(values.get("archived"))
             conn.execute(
                 """INSERT OR REPLACE INTO periods VALUES(?,?,?,?,?,?,?,?)""",
                 (
                     *key,
-                    int(values["archived"]),
-                    *(values[k] for k in ("summary", "notes", "issues", "improvement")),
+                    int(archived),
+                    *(values.get(k, "") for k in ("summary", "notes", "issues", "improvement")),
                 ),
             )
-        before = bool(existing and existing[0])
-        if values["archived"] != before:
+        if archived != bool(previous.get("archived")):
             self.store.emit(
-                "period_archived" if values["archived"] else "period_reopened",
+                "period_archived" if archived else "period_reopened",
                 account=account,
                 kind=kind,
                 date=start.isoformat(),
@@ -179,11 +191,13 @@ class Reporting:
                     labels = defaultdict(list)
                     logical = []
                     fields = {}
+                    rule_legs = None
                     for definition, value in custom[key].items():
                         d = definitions[definition]
                         if d["kind"] == "数值检定":
-                            _, legs = self.store.details(key, conn)
-                            logical.append(extension.rule_result(row, legs, value)[1])
+                            if rule_legs is None:
+                                _, rule_legs = self.store.details(key, conn)
+                            logical.append(extension.rule_detail(row, rule_legs, value, d["name"]).status)
                         elif d["kind"] in {"错误标签", "正确标签"} and value:
                             labels[d["kind"]].append(d["name"])
                         elif d["kind"] == "字段":
@@ -254,12 +268,62 @@ class Reporting:
     def report(self, campaigns):
         report = summarize(campaigns)
         labels = Counter(tag for row in campaigns for tag in row["错误标签"])
-        results = [value for row in campaigns for value in row["检定"] if value in {"一致", "矛盾"}]
+        rules = Counter(RULE_STATUS.get(value, value) for row in campaigns for value in row["检定"])
+        completed = rules["通过"] + rules["矛盾"]
         scores = [number(row["执行评分"]) for row in campaigns if row.get("执行评分")]
-        report["逻辑一致率"] = ratio(number(results.count("一致")), len(results))
+        report["逻辑一致率"] = ratio(number(rules["通过"]), completed)
+        report["检定通过"] = rules["通过"]
+        report["检定矛盾"] = rules["矛盾"]
+        report["无法检定"] = rules["无法检定"]
         report["平均执行评分"] = ratio(sum(scores, ZERO), len(scores))
         report["问题前五"] = "、".join(f"{tag} ({count})" for tag, count in labels.most_common(5))
         return report
+
+    def archive_entries(self, account, start, end):
+        """Return a navigation projection, independent of whether financial reports can be valued."""
+        with self.db.read() as conn:
+            zone = ZoneInfo(get(conn, "SELECT zone FROM accounts WHERE id=?", (account,))["zone"])
+            lower = utc_ms(datetime.combine(start, time.min, tzinfo=zone))
+            upper = (
+                utc_ms(datetime.combine(end + timedelta(days=1), time.min, tzinfo=zone))
+                if end < date.max
+                else 2**63 - 1
+            )
+            entries = {}
+            trades = rows(
+                conn.execute(
+                    """SELECT t.id,t.closed,t.finance_terms,i.code FROM trades t JOIN instruments i ON i.id=t.instrument_id
+                   WHERE t.account_id=? AND t.deleted=0 AND t.closed_utc_ms IS NOT NULL
+                   AND (t.closed_utc_ms>=? OR json_extract(t.finance_terms,'$.session.night_start') IS NOT NULL)
+                   AND t.closed_utc_ms<?""",
+                    (account, lower, upper),
+                )
+            )
+            for trade in trades:
+                day = campaign_day(trade["closed"], zone, specs_for_trade(trade))
+                if start <= day <= end:
+                    entries[day, trade["id"]] = (day, trade["id"], trade["code"], True, [])
+            for key, code, leg, stamp in conn.execute(
+                """SELECT t.id,i.code,e.id,e.timestamp FROM executions e
+                   JOIN trades t ON t.id=e.trade_id JOIN instruments i ON i.id=t.instrument_id
+                   WHERE t.account_id=? AND t.deleted=0 AND e.timestamp_utc_ms>=? AND e.timestamp_utc_ms<?
+                   ORDER BY e.timestamp_utc_ms,e.id""",
+                (account, lower, upper),
+            ):
+                day = local_day(stamp, zone)
+                item = entries.setdefault((day, key), (day, key, code, False, []))
+                item[-1].append(leg)
+            saved = []
+            for record in rows(
+                conn.execute(
+                    "SELECT * FROM periods WHERE account_id=? AND start<=?", (account, end.isoformat())
+                )
+            ):
+                first = date.fromisoformat(record["start"])
+                _, last = bounds(first, record["kind"])
+                if last >= start:
+                    saved.append({**record, "first": first, "last": last})
+        return [entries[key] for key in sorted(entries)], saved
 
     def daily_snapshot(self, account, day):
         def save(conn):
